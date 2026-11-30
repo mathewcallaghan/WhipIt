@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import urllib.error
 from collections.abc import Sequence
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -81,9 +82,15 @@ def _get_binary_version(cmd: str) -> Optional[str]:
 
 def _check_api_endpoint(url: str, suffixes: Sequence[str]) -> Tuple[bool, str]:
     try:
-        headers = {"User-Agent": f"WhipIt/{__version__} DiagnosticCollector"}
-        fetch_bounded(url, headers=headers, suffixes=suffixes, max_bytes=8192, timeout=4.0)
+        headers = {"User-Agent": f"WhipIt/{__version__} (https://github.com/mathewcallaghan/WhipIt)"}
+        fetch_bounded(url, headers=headers, suffixes=suffixes, max_bytes=8192, timeout=10.0)
         return True, "Connected (HTTP 200)"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return True, "Reachable (HTTP 404)"
+        if exc.code in (502, 503, 504):
+            return False, f"Service outage / gateway error (HTTP {exc.code})"
+        return False, f"Unavailable: HTTP {exc.code} ({str(exc)[:50]})"
     except Exception as exc:
         err_msg = str(exc)
         if "404" in err_msg:

@@ -81,7 +81,10 @@ class ActiveSession:
                 self.year = self.matching_releases[0].year
         else:
             self.artist = "Unknown Artist"
-            self.title = f"Uncataloged Audio CD ({result.tracks_count or '?'} Tracks)"
+            if getattr(result, "mb_unavailable", False):
+                self.title = f"Audio CD ({result.tracks_count or '?'} Tracks) — MusicBrainz Unavailable"
+            else:
+                self.title = f"Uncataloged Audio CD ({result.tracks_count or '?'} Tracks)"
             self.mbid = None
             self.mb_url = None
             self.discogs_url = None

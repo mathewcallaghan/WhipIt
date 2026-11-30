@@ -171,3 +171,25 @@ def no_real_drive_hardware_actions(monkeypatch):
             monkeypatch.setattr(mod, "close_tray", lambda *a, **k: None)
         if hasattr(mod, "close_drive"):
             monkeypatch.setattr(mod, "close_drive", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
+def no_real_network_requests(monkeypatch):
+    """Prevent tests and leaked GUI QThreads from making live external HTTP requests."""
+    import urllib.error
+
+    import whipit.net as net_mod
+
+    def _blocked_open(self, req):
+        raise urllib.error.URLError("Real network disabled during pytest")
+
+    monkeypatch.setattr(net_mod._IPv4HTTPHandler, "http_open", _blocked_open)
+    monkeypatch.setattr(net_mod._IPv4HTTPSHandler, "https_open", _blocked_open)
+
+    try:
+        import whipit.ui.gui.worker as worker_mod
+
+        monkeypatch.setattr(worker_mod.CoverArtWorker, "start", lambda self, *a, **kw: None)
+        monkeypatch.setattr(worker_mod.ReleaseDetailsWorker, "start", lambda self, *a, **kw: None)
+    except ImportError:
+        pass

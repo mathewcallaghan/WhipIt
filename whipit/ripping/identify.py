@@ -45,6 +45,7 @@ class DiscInspectionResult:
     tracks: List[TrackInfo] = field(default_factory=list)
     raw_output: str = ""
     error_message: Optional[str] = None
+    mb_unavailable: bool = False
 
 
 def format_duration(dur_str: Optional[str]) -> Optional[str]:
@@ -256,6 +257,8 @@ def inspect_disc(
         )
 
     mb_releases_map = {}
+    mb_lookup_failed = False
+    mb_error_detail: Optional[str] = None
     if disc_id:
         try:
             import urllib.error
@@ -282,8 +285,21 @@ def inspect_disc(
                     mb_json = json.loads(raw_mb.decode("utf-8"))
                     break
                 except urllib.error.HTTPError as err:
-                    if err.code in (429, 503) and attempt == 0:
+                    if err.code in (429, 502, 503, 504) and attempt == 0:
                         continue
+                    if err.code != 404:
+                        mb_lookup_failed = True
+                        mb_error_detail = f"HTTP {err.code}"
+                    raise
+                except (urllib.error.URLError, ConnectionResetError) as err:
+                    if attempt == 0:
+                        continue
+                    mb_lookup_failed = True
+                    mb_error_detail = str(err)
+                    raise
+                except Exception as err:
+                    mb_lookup_failed = True
+                    mb_error_detail = str(err)
                     raise
                 finally:
                     _meta._mb_mark_done()
@@ -498,11 +514,36 @@ def inspect_disc(
             if primary_tracks and not matching_releases[0].tracks:
                 matching_releases[0].tracks = list(primary_tracks)
 
+    whipper_mb_error = bool(
+        re.search(
+            r"MusicBrainzError|ResponseError|NetworkError|HTTP Error 5\d\d|"
+            r"502 Bad Gateway|503 Service|504 Gateway|timed out|"
+            r"Connection reset by peer|Failed to establish a new connection|"
+            r"Temporary failure in name resolution",
+            out,
+            re.IGNORECASE,
+        )
+    )
+
     returncode = proc.returncode if proc and proc.returncode is not None else 0
     success = (returncode == 0) or bool(primary_url or primary_artist != "Unknown Artist")
     err_msg = None
+    mb_unavailable = False
     if not success:
-        if "release not found" in out.lower() or "not found in musicbrainz" in out.lower():
+        out_lower = out.lower()
+        is_not_found = (
+            "release not found" in out_lower
+            or "not found in musicbrainz" in out_lower
+            or "notfoundexception" in out_lower
+        )
+        if mb_lookup_failed or (whipper_mb_error and not is_not_found):
+            mb_unavailable = True
+            detail_suffix = f" ({mb_error_detail})" if mb_error_detail else ""
+            err_msg = (
+                f"MusicBrainz is currently unavailable or timed out{detail_suffix}. "
+                "Please try again later, or click Edit Info to enter metadata manually."
+            )
+        elif is_not_found:
             err_msg = "Disc detected, but not catalogued in MusicBrainz database."
         else:
             err_msg = "Failed to inspect disc metadata."
@@ -527,4 +568,5 @@ def inspect_disc(
         tracks=primary_tracks,
         raw_output=out,
         error_message=err_msg,
+        mb_unavailable=mb_unavailable,
     )

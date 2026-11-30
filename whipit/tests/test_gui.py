@@ -581,3 +581,62 @@ def test_mainwindow_multidisc_auto_assigns_standalone_disc_numbers(qapp, temp_en
     finally:
         win.close()
         win.deleteLater()
+
+
+def test_inspect_disc_and_drive_panel_distinguish_musicbrainz_outage_from_uncataloged(qapp, monkeypatch):
+    import io
+    import urllib.error
+
+    from whipit.ripping.identify import inspect_disc
+    from whipit.ui.gui.drive_panel import DrivePanel
+
+    sample_out = (
+        "MusicBrainz disc id DISCID_KNOWN\n"
+        "MusicBrainz lookup URL https://musicbrainz.org/cdtoc/attach?toc=1+10+200000\n"
+        "Disc duration: 00:45:00.000, 10 audio tracks\n"
+        "CRITICAL:whipper.command.cd:MusicBrainzError: HTTP Error 502\n"
+    )
+
+    class MockProc:
+        def __init__(self, *a, **kw):
+            self.stdout = io.StringIO(sample_out)
+            self.returncode = 1
+            self.pid = 4242
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+    monkeypatch.setattr("whipit.ripping.identify.drive_has_disc", lambda *a, **kw: True)
+    monkeypatch.setattr("whipit.ripping.identify.unmount_cdda_device", lambda *a, **kw: None)
+    monkeypatch.setattr("subprocess.Popen", MockProc)
+    monkeypatch.setattr("whipit.audio.metadata._mb_throttle", lambda *a: None)
+
+    attempts = 0
+
+    def failing_502(url, *a, **kw):
+        nonlocal attempts
+        attempts += 1
+        raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)
+
+    monkeypatch.setattr("whipit.net.fetch_bounded", failing_502)
+    res_down = inspect_disc("/dev/sr0")
+    assert attempts == 2
+    assert res_down.success is False
+    assert res_down.mb_unavailable is True
+    assert "unavailable" in (res_down.error_message or "").lower()
+    assert "try again later" in (res_down.error_message or "").lower()
+
+    panel = DrivePanel(device="/dev/sr0")
+    shown = []
+    monkeypatch.setattr("whipit.ui.gui.drive_panel.show_message_dialog", lambda *a, **kw: shown.append((a[1], a[2], a[3])))
+    panel._on_identify_finished(res_down, silent=False)
+
+    assert panel.uncataloged_badge.isHidden() is False
+    assert "MusicBrainz Unavailable" in panel.uncataloged_badge.text()
+    assert panel.unknown_chk.isChecked() is False
+    assert "try Identify Disc again later" in panel.phase_detail_lbl.text()
+    assert "MusicBrainz Unavailable" in panel.album_title_lbl.text()
+    assert len(shown) == 1 and shown[0][1] == "MusicBrainz Unavailable"

@@ -93,3 +93,29 @@ def test_knoppix_diagnostic_html_formatter_and_dialog(monkeypatch):
         assert "copied to clipboard" in dlg.hud_lbl.text()
     finally:
         dlg.deleteLater()
+
+
+def test_check_api_endpoint_user_agent_and_502_outage_message(monkeypatch):
+    import urllib.error
+
+    from whipit.diagnostics import _check_api_endpoint
+
+    seen_headers = {}
+
+    def mock_fetch_ok(url, headers, suffixes, max_bytes, timeout=10.0):
+        seen_headers.update(headers)
+        return b"{}"
+
+    monkeypatch.setattr("whipit.diagnostics.fetch_bounded", mock_fetch_ok)
+    ok, msg = _check_api_endpoint("https://musicbrainz.org/ws/2/discid/abc", ("musicbrainz.org",))
+    assert ok is True
+    assert msg == "Connected (HTTP 200)"
+    assert "https://github.com/mathewcallaghan/WhipIt" in seen_headers["User-Agent"]
+
+    def mock_fetch_502(url, headers, suffixes, max_bytes, timeout=10.0):
+        raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)
+
+    monkeypatch.setattr("whipit.diagnostics.fetch_bounded", mock_fetch_502)
+    ok_502, msg_502 = _check_api_endpoint("https://musicbrainz.org/ws/2/discid/abc", ("musicbrainz.org",))
+    assert ok_502 is False
+    assert "HTTP 502" in msg_502

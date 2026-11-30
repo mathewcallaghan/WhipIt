@@ -265,3 +265,25 @@ def test_opus_transcode_immediate_cancellation(tmp_path, monkeypatch):
 
     ok = transcode_flacs_to_opus([flac], tmp_path, tmp_path / "opus", cover_art=None, cancel_event=cancel_evt)
     assert ok is False
+
+
+def test_fetch_release_details_retries_502_and_recovers(monkeypatch):
+    import urllib.error
+
+    attempts = 0
+    payload = {"title": "Recovered Album", "media": [{"position": 1, "tracks": [{"position": 1, "title": "Song 1"}]}]}
+
+    def mock_fetch(url, *a, **kw):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)
+        return json.dumps(payload).encode("utf-8")
+
+    monkeypatch.setattr("whipit.audio.metadata.fetch_bounded", mock_fetch)
+    monkeypatch.setattr("whipit.audio.metadata._mb_throttle", lambda *a: None)
+
+    details = fetch_release_details("a0000000-0000-0000-0000-000000000001")
+    assert attempts == 2
+    assert details.title == "Recovered Album"
+    assert len(details.tracks) == 1

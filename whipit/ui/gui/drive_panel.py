@@ -1984,10 +1984,25 @@ class DrivePanel(QWidget):
             self._update_links_display()
             self._render_cover_art_placeholder("No Cover Art\n\nClick to add")
             err = result.error_message or "Could not retrieve disc metadata from MusicBrainz."
-            is_uncataloged = bool(result.mb_lookup_url) or any(
-                k in err.lower() for k in ("not catalogued", "not cataloged", "not found in musicbrainz")
+            is_mb_down = bool(getattr(result, "mb_unavailable", False))
+            is_uncataloged = (not is_mb_down) and (
+                bool(result.mb_lookup_url)
+                or any(k in err.lower() for k in ("not catalogued", "not cataloged", "not found in musicbrainz"))
             )
-            if is_uncataloged:
+            if is_mb_down:
+                self.unknown_chk.setChecked(False)
+                self.uncataloged_badge.setText("⚠ MusicBrainz Unavailable")
+                self.uncataloged_badge.setStyleSheet(LED_PILL_AMBER)
+                self.uncataloged_badge.setToolTip(
+                    "MusicBrainz API is currently down or unreachable.\n"
+                    "Click 'Identify Disc' to try again later, or click 'Edit Info...' to enter titles manually."
+                )
+                self.uncataloged_badge.setVisible(True)
+                self.phase_detail_lbl.setText(
+                    "⚠ MusicBrainz is currently down or unreachable. Please try Identify Disc again later, "
+                    "or click Edit Info to enter metadata manually."
+                )
+            elif is_uncataloged:
                 self.unknown_chk.setChecked(True)
                 self.uncataloged_badge.setText("ℹ Uncataloged Disc")
                 self.uncataloged_badge.setStyleSheet(LED_PILL_UNCATALOGED)
@@ -2009,7 +2024,9 @@ class DrivePanel(QWidget):
                 barcode=getattr(result, "barcode", None) or self.session.barcode,
             )
             if not silent:
-                show_message_dialog(self, QMessageBox.Icon.Information, "Disc Inspection", err)
+                icon = QMessageBox.Icon.Warning if is_mb_down else QMessageBox.Icon.Information
+                title = "MusicBrainz Unavailable" if is_mb_down else "Disc Inspection"
+                show_message_dialog(self, icon, title, err)
 
     def start_rip(self) -> None:
         if (self.worker and self.worker.isRunning()) or (self.identify_worker and self.identify_worker.isRunning()):

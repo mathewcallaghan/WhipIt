@@ -108,6 +108,8 @@ Release : https://musicbrainz.org/release/11111111-2222-3333-4444-555555555555
     monkeypatch.setattr("whipit.ripping.identify.drive_has_disc", lambda *a, **kw: True)
     monkeypatch.setattr("whipit.ripping.identify.unmount_cdda_device", lambda *a, **kw: None)
     monkeypatch.setattr("subprocess.Popen", MockInspectProc)
+    monkeypatch.setattr("whipit.net.fetch_bounded", lambda *a, **kw: json.dumps({"releases": []}).encode("utf-8"))
+    monkeypatch.setattr("whipit.audio.metadata._mb_throttle", lambda *a: None)
 
     monkeypatch.setattr(
         "whipit.audio.metadata.fetch_release_details",
@@ -221,6 +223,7 @@ def test_drive_panel_identify_triggers_details_lookup_when_tracks_missing(monkey
     panel = DrivePanel(device="/dev/sr2")
     lookups = []
     monkeypatch.setattr(panel, "_trigger_release_details_lookup", lambda mbid, **kw: lookups.append((mbid, kw)))
+    monkeypatch.setattr(panel, "_fetch_cover_art", lambda *a, **kw: None)
 
     mbid = "e506a9f8-a9b7-4501-ab30-9c6e53c97a7f"
     res = DiscInspectionResult(
@@ -424,6 +427,8 @@ def test_workflow_edited_2cd_clears_conflicting_mbids_for_unified_album(
     monkeypatch.setattr("whipit.workflow.transcode_flacs_to_opus", lambda *a, **kw: True)
     monkeypatch.setattr("whipit.workflow.apply_replaygain", lambda d, ext: True)
     monkeypatch.setattr("whipit.workflow.verify_flac_integrity", lambda files: True)
+    monkeypatch.setattr("whipit.services.stage_metadata_service.fetch_cover_art_from_caa", lambda *a, **kw: None)
+    monkeypatch.setattr("whipit.services.extraction_service.fetch_discogs_url_from_mbid", lambda *a, **kw: None)
 
     disc_configs = [
         (
@@ -613,6 +618,8 @@ def test_workflow_track_title_edit_preserves_musicbrainz_albumid(
     monkeypatch.setattr("whipit.workflow.flac_audio_sha256", lambda p: "mock-sha256")
     monkeypatch.setattr("whipit.workflow.apply_replaygain", lambda d, ext: True)
     monkeypatch.setattr("whipit.workflow.verify_flac_integrity", lambda files: True)
+    monkeypatch.setattr("whipit.services.stage_metadata_service.fetch_cover_art_from_caa", lambda *a, **kw: None)
+    monkeypatch.setattr("whipit.services.extraction_service.fetch_discogs_url_from_mbid", lambda *a, **kw: None)
     monkeypatch.setattr(
         "whipit.workflow.read_flac_tag",
         lambda f, tag: disc_tags.get(tag.upper()),
@@ -753,6 +760,8 @@ def test_sequential_multidisc_reconciles_published_sibling_when_second_disc_unca
     monkeypatch.setattr("whipit.workflow.transcode_flacs_to_opus", fake_transcode)
     monkeypatch.setattr("whipit.workflow.apply_replaygain", lambda d, ext: True)
     monkeypatch.setattr("whipit.workflow.verify_flac_integrity", lambda files: True)
+    monkeypatch.setattr("whipit.services.stage_metadata_service.fetch_cover_art_from_caa", lambda *a, **kw: None)
+    monkeypatch.setattr("whipit.services.extraction_service.fetch_discogs_url_from_mbid", lambda *a, **kw: None)
     monkeypatch.setattr("whipit.workflow.read_flac_tag", fake_read)
     monkeypatch.setattr("whipit.workflow.write_flac_tags", fake_write)
     monkeypatch.setattr("whipit.workflow.remove_flac_tags", fake_remove)

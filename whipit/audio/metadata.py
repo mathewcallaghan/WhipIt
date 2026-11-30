@@ -634,7 +634,7 @@ def fetch_release_details(
             break
         except urllib.error.HTTPError as err:
             last_err = err
-            if err.code in (429, 503) and attempt < 2:
+            if err.code in (429, 502, 503, 504) and attempt < 2:
                 continue
             break
         except Exception as exc:

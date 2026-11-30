@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import http.client
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
-from typing import Optional
+from typing import Any, Optional, Tuple
 
 _orig_urlopen = urllib.request.urlopen
 
@@ -56,6 +58,65 @@ class _LockedRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _create_ipv4_connection(
+    address: Tuple[str, int],
+    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: Optional[Tuple[str, int]] = None,
+) -> socket.socket:
+    """Creates a TCP socket preferring IPv4 (AF_INET) to avoid stalled Linux IPv6 handshakes."""
+    host, port = address
+    err: Optional[OSError] = None
+
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            addr_infos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+        except OSError as exc:
+            if err is None:
+                err = exc
+            continue
+
+        for af, socktype, proto, _canonname, sa in addr_infos:
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(timeout)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sa)
+                return sock
+            except OSError as exc:
+                err = exc
+                if sock is not None:
+                    sock.close()
+
+    if err is not None:
+        raise err
+    raise OSError("getaddrinfo returns an empty list")
+
+
+class _IPv4HTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _create_ipv4_connection
+
+
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _create_ipv4_connection
+
+
+class _IPv4HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_IPv4HTTPConnection, req)
+
+
+class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_IPv4HTTPSConnection, req, context=self._context)
+
+
 def fetch_bounded(
     url: str,
     headers: Mapping[str, str],
@@ -77,7 +138,11 @@ def fetch_bounded(
                 raise ValueError("URL host not allowed")
             data = resp.read(max_bytes + 1)
     else:
-        opener = urllib.request.build_opener(_LockedRedirects(suffixes))
+        opener = urllib.request.build_opener(
+            _LockedRedirects(suffixes),
+            _IPv4HTTPHandler(),
+            _IPv4HTTPSHandler(),
+        )
         with opener.open(req, timeout=timeout) as resp:
             final_url = resp.geturl() if hasattr(resp, "geturl") else url
             if not _host_ok(final_url, suffixes):

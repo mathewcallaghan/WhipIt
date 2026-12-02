@@ -93,9 +93,9 @@ def install_launcher(custom_exec: Optional[str] = None) -> Tuple[bool, Path]:
     icon_file = install_icon()
     if exec_target.endswith(" -m whipit"):
         py_bin = exec_target[: -len(" -m whipit")]
-        exec_line = f'"{py_bin}" -m whipit'
+        exec_line = f'"{py_bin}" -m whipit' if " " in py_bin else f'{py_bin} -m whipit'
     else:
-        exec_line = f'"{exec_target}"'
+        exec_line = f'"{exec_target}"' if " " in exec_target else exec_target
 
     content = f"""[Desktop Entry]\nVersion=1.0\nType=Application\nName=WhipIt\nComment=Archival AccurateRip FLAC master and Opus 192k mirror\nExec={exec_line}\nIcon={icon_file}\nTerminal=false\nCategories=AudioVideo;Audio;\n"""
     desktop_file.write_text(content, encoding="utf-8")

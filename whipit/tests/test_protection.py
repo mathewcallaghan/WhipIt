@@ -22,8 +22,8 @@ def test_is_copy_protected_disc_keywords() -> None:
 
 
 def test_is_copy_protected_disc_barcode_and_mixed_mode() -> None:
-    assert is_copy_protected_disc(barcode="724359123421") is True
-    assert is_copy_protected_disc(barcode="0724359123421") is True
+    assert is_copy_protected_disc(barcode="724359123421") is False
+    assert is_copy_protected_disc(barcode="0724359123421") is False
     assert is_copy_protected_disc(barcode="007567891234") is False
     assert is_copy_protected_disc(is_mixed_mode=True) is True
     assert is_copy_protected_disc(is_mixed_mode=False) is False
@@ -123,7 +123,7 @@ def test_drive_panel_copy_protection_badge_and_safe_preset(
     assert panel.protected_badge.isHidden() is True
     assert panel._safe_speed_override is None
 
-    # 3. EMI 7243 barcode detected via inspection / details triggers badge and survives audio polls
+    # 3a. Ordinary EMI 7243 barcode without protection keywords must NOT trigger badge
     barcode_res = DiscInspectionResult(
         success=True,
         artist="EMI Artist",
@@ -141,6 +141,29 @@ def test_drive_panel_copy_protection_badge_and_safe_preset(
         ],
     )
     panel._on_identify_finished(barcode_res, silent=True)
+    assert panel.protected_badge.isHidden() is True
+    assert panel._safe_speed_override is None
+
+    # 3b. Explicit Copy Control metadata triggers badge and survives audio polls
+    protected_res = DiscInspectionResult(
+        success=True,
+        artist="EMI Artist",
+        title="Protected Title",
+        mbid="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        mb_url="https://musicbrainz.org/release/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        barcode="724359123421",
+        disambiguation="Copy Control",
+        matching_releases=[
+            ReleaseOption(
+                mbid="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                artist="EMI Artist",
+                title="Protected Title",
+                barcode="724359123421",
+                disambiguation="Copy Control",
+            )
+        ],
+    )
+    panel._on_identify_finished(protected_res, silent=True)
     assert panel.protected_badge.isHidden() is False
     assert panel._safe_speed_override == 4
 

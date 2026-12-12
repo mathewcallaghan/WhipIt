@@ -36,16 +36,11 @@ def is_copy_protected_disc(
     if any(keyword in combined_text for keyword in PROTECTION_KEYWORDS):
         return True
 
-    # 2. Enhanced CD (CDS_MIXED dual-session format)
+    # 2. Enhanced CD / CDS_MIXED dual-session format
     if is_mixed_mode:
         return True
 
-    # 3. Copy-Control Barcode Prefixes (e.g. EMI / Virgin 7243... series)
-    clean_barcode = barcode.strip() if barcode else ""
-    if clean_barcode.startswith(("7243", "07243")):
-        return True
-
-    # 4. Check for Q sub-channel CRC errors reported during TOC scanning
+    # 3. Check for Q sub-channel CRC errors reported during TOC scanning
     crc_matches = _RE_Q_SUBCHANNEL_CRC.findall(whipper_info_stdout or "")
     if crc_matches and sum(int(c) for c in crc_matches) > 0:
         return True

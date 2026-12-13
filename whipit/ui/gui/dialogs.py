@@ -615,14 +615,14 @@ def prompt_extraction_error_dialog(
         )
         body_text = (
             f"The optical drive stopped responding for 60s while reading <b>{tr_str}</b>.<br>"
-            "This indicates a kernel SCSI deadlock on corrupted disc sectors."
+            "This usually happens when the drive laser encounters physical scuffs, scratches, or copy-protection errors."
         )
     else:
         title_text = (
             "<span style='color: #00E5FF; font-weight: bold; font-size: 14px;'>"
             f"💿 Extraction Halted on {html.escape(device)}</span>"
         )
-        body_text = "cd-paranoia encountered uncorrectable read errors or severe surface scratches."
+        body_text = "The optical drive encountered unreadable audio sectors or severe disc scratches."
 
     lbl_title = QLabel(title_text)
     lbl_title.setTextFormat(Qt.TextFormat.RichText)
@@ -662,19 +662,23 @@ def prompt_extraction_error_dialog(
     drive_combo.setEnabled(False)
     rb_switch.toggled.connect(lambda chk: drive_combo.setEnabled(chk and bool(other_drives)))
 
-    rb_keep = QRadioButton(f"Skip Track {tr_num} & Rescue Remaining Tracks (--keep-going)")
-    rb_raw = QRadioButton("Emergency raw sector fallback (cdrdao --paranoia-mode 0)")
+    rb_keep = QRadioButton(f"Skip Track {tr_num} & Rescue Remaining Tracks")
+    rb_keep.setToolTip("Skips the unreadable track and extracts all remaining readable music from the disc.")
+    rb_raw = QRadioButton("Fast Sequential Rescue (No Error Verification)")
     if not shutil.which("cdrdao"):
         rb_raw.setEnabled(False)
-        rb_raw.setToolTip("Requires 'cdrdao' installed in PATH.")
+        rb_raw.setToolTip("Unavailable because the raw disc-reading component is not installed on this system.")
     else:
-        rb_raw.setToolTip("Bypasses cd-paranoia jitter loops with a sequential raw sector pass (unverified).")
+        rb_raw.setToolTip(
+            "Reads audio sectors in one continuous pass without repetitive error-correction retries. "
+            "Useful for copy-protected or heavily scuffed CDs, but skips checksum verification."
+        )
 
     rb_4x = QRadioButton("Retry album at slow speed (4x)")
     rb_8x = QRadioButton("Retry album at moderate speed (8x)")
     rb_eject = QRadioButton("Eject disc to inspect/clean, then retry")
 
-    rb_partial = QRadioButton("Accept partial rip (keep already-extracted tracks)")
+    rb_partial = QRadioButton("Save partial album (keep already-extracted tracks)")
     if not has_partial_tracks:
         rb_partial.setEnabled(False)
         rb_partial.setToolTip("No completed tracks have been extracted yet.")
@@ -1019,7 +1023,7 @@ class EditMetadataDialog(QDialog):
         )
 
         self.detach_mb_chk = QCheckBox(
-            "Detach from MusicBrainz Release ID (clear release MBID tags)"
+            "Detach from MusicBrainz release match (clear release ID tags)"
         )
         self.detach_mb_chk.setToolTip(
             "Recommended when correcting album title, artist, year,\n"
@@ -1394,7 +1398,7 @@ class PreferencesDialog(QDialog):
         flac_row.addWidget(self.flac_browse_btn)
         dest_layout.addLayout(flac_row)
 
-        self.opus_chk = QCheckBox("Generate Opus 192k portable mirror archive")
+        self.opus_chk = QCheckBox("Generate portable Opus mirror archive")
         self.opus_chk.setChecked(self.prefs.generate_opus)
         self.opus_chk.toggled.connect(self._toggle_opus_fields)
         dest_layout.addWidget(self.opus_chk)
@@ -1447,8 +1451,8 @@ class PreferencesDialog(QDialog):
         r_idx = self.retries_combo.findData(cur_retries)
         self.retries_combo.setCurrentIndex(r_idx if r_idx >= 0 else 1)
         self.retries_combo.setToolTip(
-            "Number of read passes cd-paranoia attempts on corrupted sectors before prompting for error recovery.\n"
-            "Higher settings (20–30) help resolve hairline scuffs when paired with a 4x read speed cap."
+            "Number of read attempts on damaged sectors before prompting for recovery.\n"
+            "Higher settings (20–30) help resolve hairline scuffs when paired with a 4x read speed limit."
         )
         retries_row.addWidget(self.retries_combo)
         retries_row.addStretch(1)
@@ -1854,7 +1858,7 @@ class DiagnosticDialog(QDialog):
             self.debug_text_box.setPlainText(
                 "No debug.log found for the current session.\n\n"
                 "To record diagnostic traces, enable 'Enable Verbose Debug Logging' in "
-                "Edit -> Preferences (or launch with WHIPIT_DEBUG=1)."
+                "Edit -> Preferences."
             )
             self.debug_hud_lbl.setText("No active debug log")
             return

@@ -499,7 +499,7 @@ class DrivePanel(QWidget):
             self.interface_badge.setStyleSheet(LED_PILL_MUTED)
             self.speed_badge.setText("○ Max: --")
             self.speed_badge.setStyleSheet(LED_PILL_MUTED)
-            self.cache_badge.setText("○ Cache: --")
+            self.cache_badge.setText("○ Drive Cache: --")
             self.cache_badge.setStyleSheet(LED_PILL_MUTED)
             return
 
@@ -525,17 +525,21 @@ class DrivePanel(QWidget):
 
         defeats = get_whipper_defeats_cache(dev)
         if defeats is True:
-            self.cache_badge.setText("● Cache: Defeated")
+            self.cache_badge.setText("● Drive Cache: Cleared")
             self.cache_badge.setStyleSheet(LED_PILL_AMBER if usb else LED_PILL_GREEN)
-            self.cache_badge.setToolTip("whipper.conf defeats_cache = True")
+            self.cache_badge.setToolTip(
+                "Drive read buffer is actively cleared between reads for maximum verification accuracy."
+            )
         elif defeats is False:
-            self.cache_badge.setText("● Cache: Bypass")
+            self.cache_badge.setText("● Drive Cache: Standard")
             self.cache_badge.setStyleSheet(LED_PILL_GREEN if usb else LED_PILL_CYAN)
-            self.cache_badge.setToolTip("whipper.conf defeats_cache = False (recommended for USB stability)")
+            self.cache_badge.setToolTip(
+                "Uses standard drive buffering (recommended for external USB drive stability)."
+            )
         else:
-            self.cache_badge.setText("○ Cache: Auto")
+            self.cache_badge.setText("○ Drive Cache: Auto")
             self.cache_badge.setStyleSheet(LED_PILL_MUTED)
-            self.cache_badge.setToolTip("defeats_cache not yet configured in whipper.conf")
+            self.cache_badge.setToolTip("Drive cache mode will be configured automatically before extraction.")
 
     def _update_media_spec_strip(self) -> None:
         opus_rate = getattr(self.prefs, "opus_bitrate", 192)
@@ -705,7 +709,7 @@ class DrivePanel(QWidget):
         self.speed_badge.setObjectName("speedBadge")
         hw_pills_row.addWidget(self.speed_badge)
 
-        self.cache_badge = QLabel("○ Cache: --")
+        self.cache_badge = QLabel("○ Drive Cache: --")
         self.cache_badge.setFont(pill_font)
         self.cache_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.cache_badge.setFixedHeight(22)
@@ -739,8 +743,8 @@ class DrivePanel(QWidget):
         self.protected_badge.setFixedHeight(22)
         self.protected_badge.setStyleSheet(LED_PILL_UNCATALOGED)
         self.protected_badge.setToolTip(
-            "Non-standard Q-subchannel errors or Copy Control metadata detected.\n"
-            "Safe Extraction Mode (4x Speed + Cache Bypass) is recommended."
+            "Copy-control markers or disc read anomalies detected.\n"
+            "Safe Extraction Mode (4x speed limit + USB-safe drive cache) is recommended."
         )
         self.protected_badge.setVisible(False)
         hw_pills_row.addWidget(self.protected_badge)
@@ -792,7 +796,7 @@ class DrivePanel(QWidget):
             "Rips discs not found in MusicBrainz using generic or custom-edited tags.\n"
             "Automatically enabled when an uncataloged CD is detected or when you edit metadata."
         )
-        self.overwrite_chk = QCheckBox("Replace existing archive")
+        self.overwrite_chk = QCheckBox("Replace existing album folder")
         self.overwrite_chk.setToolTip(
             "Replaces an existing destination folder for this album without prompting\n"
             "(a backup is preserved during publication).\n"
@@ -1856,7 +1860,7 @@ class DrivePanel(QWidget):
                 pass
             self._update_hardware_pills()
         self.log_emitted.emit(
-            f"[{dev}] Applied Copy-Protected CD preset: 4x speed limit + Cache Bypass enabled."
+            f"[{dev}] Applied Copy-Protected CD preset: 4x speed limit + USB-safe drive cache enabled."
         )
 
     def _evaluate_copy_protection(
@@ -1882,8 +1886,8 @@ class DrivePanel(QWidget):
                 self.apply_safe_extraction_preset()
             if update_detail_label or was_hidden:
                 self.phase_detail_lbl.setText(
-                    "🛡️ Copy-Protected CD (CDS200 / Key2Audio) detected. "
-                    "Automatically applied Safe Extraction Mode (4x Speed + Skip Errors)."
+                    "🛡️ Copy-Protected CD detected. "
+                    "Automatically applied Safe Extraction Mode (4x speed limit + skip unreadable tracks)."
                 )
         else:
             self._safe_speed_override = None
@@ -2086,7 +2090,7 @@ class DrivePanel(QWidget):
         self._reset_telemetry_hud()
         self.track_table.reset_statuses()
         self.rip_progress_bar.setRange(0, 0)
-        self.rip_progress_bar.setFormat("Initializing Whipper...")
+        self.rip_progress_bar.setFormat("Initializing extraction...")
         self.opus_progress_bar.setRange(0, 100)
         self.opus_progress_bar.setValue(0)
         self.opus_progress_bar.setFormat("Waiting for FLAC extraction...")
@@ -2367,7 +2371,8 @@ class DrivePanel(QWidget):
         if clean and level in (LogLevel.INFO, LogLevel.OK, LogLevel.WARN, LogLevel.HEADER):
             self.phase_detail_lbl.setText(clean)
             if any(k in clean.lower() for k in ("calibrat", "accuraterip", "table of contents", "spin-up")):
-                if self.rip_progress_bar.maximum() == 0 or "whipper" in self.rip_progress_bar.format().lower():
+                fmt_low = self.rip_progress_bar.format().lower()
+                if self.rip_progress_bar.maximum() == 0 or "initializing" in fmt_low or "whipper" in fmt_low:
                     self.rip_progress_bar.setFormat(clean)
         dev_tag = f"[{self.device_path}] " if self.device_path else ""
         self.log_emitted.emit(f"{dev_tag}{prefix} {message}")
@@ -3052,16 +3057,17 @@ class DrivePanel(QWidget):
         if prompt_type == "prompt_cdr_detected":
             return prompt_yes_no_dialog(
                 self,
-                "CD-R Disc Detected",
+                "Recordable CD (CD-R) Detected",
                 f"The disc in {payload} appears to be a recordable CD-R.\n"
-                "AccurateRip checksums may not apply.\n\nContinue ripping with --cdr?",
+                "Online checksum verification may not apply to home-burned discs.\n\n"
+                "Continue ripping?",
             )
         if prompt_type == "prompt_unknown_disc":
             return prompt_yes_no_dialog(
                 self,
-                "Uncataloged Disc",
-                "This Audio CD was not found in the MusicBrainz database.\n\n"
-                "Continue ripping with generic track metadata (-U)?",
+                "Disc Not Found Online",
+                "This Audio CD was not found in the online MusicBrainz database.\n\n"
+                "Continue ripping with generic track titles (which you can edit)?",
             )
         if prompt_type == "select_loaded_drive":
             return prompt_select_loaded_drive_dialog(self, payload)

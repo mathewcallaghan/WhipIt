@@ -460,7 +460,7 @@ def test_extraction_error_dialog_excludes_current_drive_and_disables_empty_parti
         for rb in self.findChildren(QRadioButton):
             if "Switch to another" in rb.text():
                 seen_switch_enabled.append(rb.isEnabled())
-            if "Accept partial rip" in rb.text():
+            if "Save partial album" in rb.text():
                 seen_partial_enabled.append(rb.isEnabled())
         return int(QDialog.DialogCode.Rejected)
 

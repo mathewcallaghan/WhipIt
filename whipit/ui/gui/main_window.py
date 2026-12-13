@@ -504,7 +504,7 @@ class MainWindow(QMainWindow):
         # Live Console (Collapsed Drawer Mode by default)
         console_header = QHBoxLayout()
         self.console_toggle_btn = QToolButton()
-        self.console_toggle_btn.setText("▶ Show Live Whipper && Activity Console")
+        self.console_toggle_btn.setText("▶ Show Live Activity Console")
         self.console_toggle_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.console_toggle_btn.setCheckable(True)
         self.console_toggle_btn.setChecked(False)
@@ -1009,7 +1009,7 @@ class MainWindow(QMainWindow):
     def _toggle_console(self, checked: bool) -> None:
         self.console_box.setVisible(checked)
         self.console_toggle_btn.setText(
-            "▼ Hide Live Whipper && Activity Console" if checked else "▶ Show Live Whipper && Activity Console"
+            "▼ Hide Live Activity Console" if checked else "▶ Show Live Activity Console"
         )
 
     def _append_console(self, text: str) -> None:

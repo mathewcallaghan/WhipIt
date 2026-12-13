@@ -207,7 +207,7 @@ class RippingEngine:
                     if self.speed != capped_speed:
                         self.ui.on_log(
                             LogLevel.INFO,
-                            f"Defensive --keep-going mode: capping read speed to {capped_speed}x on {self.device_path}.",
+                            f"Defensive error-skipping mode: limiting read speed to {capped_speed}x on {self.device_path}.",
                         )
                     self.speed = capped_speed
                     runner.speed = capped_speed
@@ -350,7 +350,7 @@ class RippingEngine:
                         skip_tracks.add(stalled_tr)
                         self.ui.on_log(
                             LogLevel.WARN,
-                            f"Blacklisting stalled track {stalled_tr} and resuming with --keep-going...",
+                            f"Skipping stalled Track {stalled_tr} and rescuing remaining tracks...",
                         )
                         last_stalled_track = None
                         continue
@@ -504,21 +504,21 @@ class RippingEngine:
                         skip_tracks.add(last_stalled_track)
                         self.ui.on_log(
                             LogLevel.WARN,
-                            f"Blacklisting stalled track {last_stalled_track} and resuming with --keep-going...",
+                            f"Skipping stalled Track {last_stalled_track} and rescuing remaining tracks...",
                         )
                         last_stalled_track = None
                     elif rip_res.stalled:
                         self.ui.on_log(
                             LogLevel.WARN,
-                            "Drive stalled before track extraction began; resuming with --keep-going...",
+                            "Drive stalled before track extraction began; retrying with error-skipping enabled...",
                         )
                     else:
-                        self.ui.on_log(LogLevel.INFO, "Resuming with --keep-going to rescue remaining readable tracks...")
+                        self.ui.on_log(LogLevel.INFO, "Skipping unreadable sectors to rescue remaining tracks...")
                     keep_going = True
                 elif err_choice.action == ExtractionErrorAction.RAW_SECTOR_FALLBACK:
                     self.ui.on_log(
                         LogLevel.HEADER,
-                        f"Starting emergency raw sector extraction on {self.device_path} (cdrdao --paranoia-mode 0)...",
+                        f"Starting fast sequential sector rescue on {self.device_path}...",
                     )
                     if self.stage_dir.exists():
                         for item in self.stage_dir.iterdir():

@@ -236,7 +236,62 @@ def test_pro_audio_qss_theme_tokens_applied(win):
     assert scroll_child.objectName() == "mainScrollContent"
     assert win.drive_panel.objectName() == "drivePanel"
     assert win.drive_panel.testAttribute(Qt.WidgetAttribute.WA_StyledBackground) is True
-    assert "&&" in win.console_toggle_btn.text()
+    assert "Live Activity Console" in win.console_toggle_btn.text()
+    assert "Whipper" not in win.console_toggle_btn.text()
+
+
+def test_ui_terminology_free_of_cli_flags_and_backend_names(win, monkeypatch) -> None:
+    from PyQt6.QtWidgets import QDialog, QLabel, QRadioButton
+
+    from whipit.ui.gui.dialogs import prompt_extraction_error_dialog
+
+    forbidden = (
+        "--keep-going",
+        "(-U)",
+        "--cdr",
+        "--paranoia-mode",
+        "cd-paranoia",
+        "cdrdao",
+        "defeats_cache",
+        "kernel SCSI",
+    )
+
+    for widget in (
+        win.keep_going_chk,
+        win.unknown_chk,
+        win.overwrite_chk,
+        win.drive_panel.cache_badge,
+        win.drive_panel.protected_badge,
+        win.console_toggle_btn,
+    ):
+        combined = f"{widget.text()} {widget.toolTip()}"
+        for token in forbidden:
+            assert token not in combined
+        assert "whipper" not in combined.lower()
+
+    captured_texts = []
+
+    def spy_exec(self_dlg: QDialog) -> int:
+        for lbl in self_dlg.findChildren(QLabel):
+            captured_texts.extend([lbl.text(), lbl.toolTip()])
+        for rb in self_dlg.findChildren(QRadioButton):
+            captured_texts.extend([rb.text(), rb.toolTip()])
+        return int(QDialog.DialogCode.Rejected)
+
+    monkeypatch.setattr(QDialog, "exec", spy_exec)
+    for stall_flag in (False, True):
+        captured_texts.clear()
+        prompt_extraction_error_dialog(
+            None,
+            "/dev/sr0",
+            [("/dev/sr0", "DRIVE_A")],
+            has_partial_tracks=True,
+            is_hardware_stall=stall_flag,
+        )
+        joined = " ".join(captured_texts)
+        for token in forbidden:
+            assert token not in joined
+        assert "whipper" not in joined.lower()
 
 
 def test_override_checkboxes_have_plain_labels_tooltips_and_auto_uncataloged(win) -> None:

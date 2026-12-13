@@ -1260,7 +1260,7 @@ def test_raw_sector_dialog_radio_enabled_and_selected(monkeypatch):
 
     def select_raw_exec(self):
         for rb in self.findChildren(QRadioButton):
-            if "Emergency raw sector fallback" in rb.text():
+            if "Fast Sequential Rescue" in rb.text():
                 assert rb.isEnabled() is True
                 rb.setChecked(True)
         return int(QDialog.DialogCode.Accepted)

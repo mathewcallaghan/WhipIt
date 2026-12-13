@@ -32,7 +32,7 @@ def test_drive_panel_hardware_led_pills_reflect_hardware_state(monkeypatch: pyte
     panel = DrivePanel(device="/dev/sr0")
     assert "USB" in panel.interface_badge.text()
     assert "Max 24x" in panel.speed_badge.text()
-    assert "Cache: Bypass" in panel.cache_badge.text()
+    assert "Drive Cache: Standard" in panel.cache_badge.text()
     assert "+6" in panel.offset_badge.text()
 
     # Switching to SATA + defeats_cache=True + None max speed updates pills cleanly
@@ -44,7 +44,7 @@ def test_drive_panel_hardware_led_pills_reflect_hardware_state(monkeypatch: pyte
     panel.set_device("/dev/sr1")
     assert "SATA" in panel.interface_badge.text()
     assert "Max --" in panel.speed_badge.text()
-    assert "Cache: Defeated" in panel.cache_badge.text()
+    assert "Drive Cache: Cleared" in panel.cache_badge.text()
     assert "Not Configured" in panel.offset_badge.text()
 
     # None device resets hardware pills safely

@@ -143,3 +143,32 @@ def test_drive_panel_hud_updates_and_deduplicates_retries_and_stalls() -> None:
     assert "Retries: 0" in panel.hud_stats_lbl.text()
     assert "Stalls: 0" in panel.hud_stats_lbl.text()
     assert all(s == SEG_EMPTY for s in panel.sector_heatmap.segments)
+
+
+def test_drive_panel_and_parser_debug_log_stalls_retries_and_fixups(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.ui.gui.drive_panel import DrivePanel
+
+    _ = QApplication.instance() or QApplication([])
+    panel = DrivePanel(device="/dev/sr0")
+
+    parser = WhipperStreamParser(max_tries=10)
+    parser.current_track = 2
+
+    with caplog.at_level(logging.DEBUG):
+        fix_ev = parser.parse_line("##: 2 [fixup edge] @ 1500\n")
+        assert isinstance(fix_ev, SectorFixupEvent)
+        hdr_ev = parser.parse_line("INFO:whipper.command.cd:ripping track 2 of 4 (try 2): 02. Track.flac\n")
+        assert isinstance(hdr_ev, TrackProgressEvent)
+        panel._on_whipper_event(hdr_ev)
+        panel._on_whipper_event(DriveStallEvent(seconds_stalled=30.0, wchan="scsi_wait", track_number=2))
+
+    msgs = [r.message for r in caplog.records]
+    assert any("[WhipperStreamParser] Sector fixup tick:" in m and "code=2" in m for m in msgs)
+    assert any("[WhipperStreamParser] Track retry header:" in m and "try=2/10" in m for m in msgs)
+    assert any("HUD retry counter incremented: retries=1 track=2 try=2/10" in m for m in msgs)
+    assert any("HUD stall counter incremented: stalls=1 track=2" in m for m in msgs)

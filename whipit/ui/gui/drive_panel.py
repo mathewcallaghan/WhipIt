@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import html
+import logging
 import re
 import time
 import uuid
@@ -128,6 +129,8 @@ from whipit.ui.gui.worker import (
     ReleaseDetailsWorker,
     RipWorker,
 )
+
+logger = logging.getLogger(__name__)
 
 PIPELINE_STEPS: List[Tuple[str, str, List[WorkflowState]]] = [
     ("DISC_DETECTED", "1. Disc Ready", [WorkflowState.DISC_DETECTED]),
@@ -567,8 +570,19 @@ class DrivePanel(QWidget):
             if drive_st in (0, CDS_DRIVE_NOT_READY) or (drive_st == CDS_DISC_OK and disc_st == 0):
                 return
 
-        prev_drive_st = self._last_disc_status[0]
+        prev_status = self._last_disc_status
+        prev_drive_st = prev_status[0]
         self._last_disc_status = (drive_st, disc_st)
+        if (drive_st, disc_st) != prev_status:
+            logger.debug(
+                "[%s] Drive status changed: %s -> (%d, %d) (was_ejected=%s, identified=%s)",
+                self.device_path,
+                prev_status,
+                drive_st,
+                disc_st,
+                self._disc_was_ejected,
+                self._disc_identified,
+            )
         has_audio = (drive_st == CDS_DISC_OK) and (disc_st in (CDS_AUDIO, CDS_MIXED))
         is_data_disc = (drive_st == CDS_DISC_OK) and (
             disc_st in (CDS_DATA_1, CDS_DATA_2, CDS_XA_2_1, CDS_XA_2_2)
@@ -1887,6 +1901,20 @@ class DrivePanel(QWidget):
             self.rip_progress_bar.setFormat("Idle")
 
     def _on_identify_finished(self, result: DiscInspectionResult, silent: bool = False) -> None:
+        logger.debug(
+            "[%s] Identify finished: success=%s silent=%s artist=%r title=%r mbid=%s "
+            "disc=%s/%s tracks=%d releases=%d",
+            self.device_path,
+            result.success,
+            silent,
+            result.artist,
+            result.title,
+            result.mbid,
+            result.disc_number,
+            result.total_discs,
+            len(result.tracks),
+            len(result.matching_releases),
+        )
         self._set_controls_running(False)
         self._last_inspection = result
         self.session.set_from_inspection(result)
@@ -2079,6 +2107,19 @@ class DrivePanel(QWidget):
             or any(tr.title for tr in self.session.tracks)
         )
         init_meta = self.session.to_album_metadata() if has_custom else None
+        logger.debug(
+            "[%s] Starting rip: release_id=%s speed=%s init_meta=%s",
+            dev,
+            selected_release_id,
+            speed,
+            (
+                f"artist={init_meta.artist!r}, album={init_meta.album!r}, "
+                f"disc={init_meta.disc_number}/{init_meta.total_discs}, "
+                f"clear_mbid={init_meta.clear_musicbrainz_release_id}"
+            )
+            if init_meta
+            else None,
+        )
 
         WorkerClass = _get_override("RipWorker", RipWorker)
         self.worker = WorkerClass(
@@ -2132,6 +2173,13 @@ class DrivePanel(QWidget):
         active_cal = bool(self.calibrate_worker and self.calibrate_worker.isRunning())
         if not (active_rip or active_cal):
             return
+        logger.debug(
+            "[%s] cancel_active_operation confirm=%s active_rip=%s active_cal=%s",
+            self.device_path,
+            confirm,
+            active_rip,
+            active_cal,
+        )
         if confirm:
             label = "rip" if active_rip else "calibration"
             ans = QMessageBox.question(
@@ -2171,6 +2219,7 @@ class DrivePanel(QWidget):
             return
 
         post_processing = _is_worker_running(self.worker)
+        logger.debug("[%s] eject_drive requested (post_processing=%s)", self.device_path, post_processing)
         self.session.is_disc_loaded = False
         self._last_disc_status = (0, 0)
         self._disc_was_ejected = True
@@ -2272,6 +2321,7 @@ class DrivePanel(QWidget):
             return
 
         post_processing = _is_worker_running(self.worker)
+        logger.debug("[%s] close_drive_tray requested (post_processing=%s)", self.device_path, post_processing)
         self.eject_btn.setEnabled(False)
         if not post_processing:
             self.phase_detail_lbl.setText(f"Closing tray for {dev}...")
@@ -2373,6 +2423,15 @@ class DrivePanel(QWidget):
         disc_number: Optional[int] = None,
         total_discs: Optional[int] = None,
     ) -> None:
+        logger.debug(
+            "[%s] Details resolved: mbid=%s tracks=%d disc=%s/%s overridden=%s",
+            self.device_path,
+            mbid,
+            len(tracks),
+            disc_number,
+            total_discs,
+            self.session.mb_release_overridden,
+        )
         if not self.session.mb_release_overridden:
             if disc_number is not None and (self.session.disc_number is None or self.session.disc_number == disc_number):
                 self.session.disc_number = disc_number
@@ -2446,6 +2505,15 @@ class DrivePanel(QWidget):
                     self.rip_progress_bar.setFormat("Extraction Complete — Not in AccurateRip (100%)")
 
     def _on_state_changed(self, state: WorkflowState, manifest: JobManifest) -> None:
+        logger.debug(
+            "[%s] Workflow state=%s job=%s artist=%r album=%r mbid=%s",
+            self.device_path,
+            state.value,
+            manifest.job_id,
+            manifest.metadata.artist,
+            manifest.metadata.album,
+            manifest.metadata.musicbrainz_id,
+        )
         if manifest.metadata.album != "Unknown Album" or manifest.metadata.artist != "Unknown Artist":
             self.session.artist = manifest.metadata.artist
             self.session.title = manifest.metadata.album
@@ -2580,6 +2648,14 @@ class DrivePanel(QWidget):
                 self._hud_stall_count += 1
                 self._hud_in_stall_episode = True
                 self._hud_stall_track = event.track_number
+                logger.debug(
+                    "[%s] HUD stall counter incremented: stalls=%d track=%s seconds=%.1fs wchan=%s",
+                    self.device_path,
+                    self._hud_stall_count,
+                    event.track_number,
+                    event.seconds_stalled,
+                    event.wchan,
+                )
             self.sector_heatmap.record_stall(event.track_number)
             self.track_table.mark_track_stall(event.track_number)
             self._update_hud_label(None)
@@ -2642,7 +2718,18 @@ class DrivePanel(QWidget):
                 self.disc_status_badge.setText(f"Ripping Track {event.current_track:02d}")
                 self.disc_status_badge.setStyleSheet(STATUS_BADGE_AUDIO)
             if event.try_number > 1:
-                self._hud_retry_keys.add((event.current_track, event.try_number))
+                retry_key = (event.current_track, event.try_number)
+                if retry_key not in self._hud_retry_keys:
+                    self._hud_retry_keys.add(retry_key)
+                    logger.debug(
+                        "[%s] HUD retry counter incremented: retries=%d track=%d try=%d/%d reason=%r",
+                        self.device_path,
+                        len(self._hud_retry_keys),
+                        event.current_track,
+                        event.try_number,
+                        getattr(event, "max_tries", 10),
+                        event.retry_reason,
+                    )
             self.sector_heatmap.record_progress(
                 track=event.current_track,
                 total_tracks=event.total_tracks,
@@ -2810,6 +2897,15 @@ class DrivePanel(QWidget):
         if not self.session.matching_releases or idx < 0 or idx >= len(self.session.matching_releases):
             return
         rel = self.session.matching_releases[idx]
+        logger.debug(
+            "[%s] Release pressing selected idx=%d mbid=%s artist=%r title=%r tracks=%d",
+            self.device_path,
+            idx,
+            rel.mbid,
+            rel.artist,
+            rel.title,
+            len(rel.tracks),
+        )
         self.session.select_release(rel)
         self.album_title_lbl.setText(self.session.display_title)
         self._update_links_display()
@@ -2855,6 +2951,11 @@ class DrivePanel(QWidget):
             try:
                 res = self._dispatch_modal_prompt(request.prompt_type, request.payload)
             except Exception:
+                logger.exception(
+                    "[%s] Exception dispatching modal prompt %s",
+                    self.device_path,
+                    request.prompt_type,
+                )
                 res = GuiInteractionAdapter._default_for_prompt(request.prompt_type)
             request.resolve(res)
 

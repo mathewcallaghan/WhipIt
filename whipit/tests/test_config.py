@@ -24,6 +24,7 @@ def test_default_preferences_with_env_override(temp_env):
     assert prefs.opus_bitrate == 192
     assert prefs.default_speed is None
     assert prefs.auto_eject is True
+    assert prefs.debug_mode is False
 
 
 def test_default_preferences_standard(monkeypatch):
@@ -183,3 +184,10 @@ def test_user_preferences_max_retries_validation_and_roundtrip(temp_env):
     prefs = UserPreferences(max_retries=20)
     assert save_preferences(prefs) is True
     assert load_preferences().max_retries == 20
+
+
+def test_user_preferences_debug_mode_roundtrip(temp_env):
+    prefs = UserPreferences(debug_mode=True)
+    assert save_preferences(prefs) is True
+    loaded = load_preferences()
+    assert loaded.debug_mode is True

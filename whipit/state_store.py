@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import fcntl
 import json
+import logging
 import os
 import re
 import shutil
@@ -15,6 +16,8 @@ from typing import Dict, List, Optional, Set
 
 from whipit.config import get_log_dir
 from whipit.models import CURRENT_SCHEMA_VERSION, JobManifest, WorkflowState
+
+logger = logging.getLogger(__name__)
 
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -56,8 +59,10 @@ class ManifestStore:
                 raise OSError("stale lock inode")
             os.ftruncate(fd, 0)
             os.write(fd, f"{os.getpid()}\n".encode())
+            logger.debug("Acquired job lock: job_id=%s fd=%s", job_id, fd)
             return fd
         except OSError:
+            logger.debug("Failed acquiring job lock (contention or error): job_id=%s", job_id)
             os.close(fd)
             return None
 
@@ -65,6 +70,7 @@ class ManifestStore:
         """Release the kernel lock without unlinking the lock inode."""
         if fd is None:
             return
+        logger.debug("Releasing job lock: job_id=%s fd=%s", job_id, fd)
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import logging
 import os
 import shutil
 import signal
@@ -36,6 +37,7 @@ CDS_XA_2_2: int = 104
 CDS_MIXED: int = 105
 
 _orig_subprocess_run = subprocess.run
+logger = logging.getLogger(__name__)
 
 
 def _cfg() -> Any:
@@ -136,6 +138,7 @@ def reset_optical_drive(dev_path: str = "/dev/cdrom") -> bool:
             reset_file = curr / "reset"
             if reset_file.exists():
                 try:
+                    logger.debug("Resetting optical drive bus via %s for %s", reset_file, dev_path)
                     reset_file.write_text("1", encoding="utf-8")
                     time.sleep(1.0)
                     return True
@@ -244,6 +247,9 @@ def release_drive_locks(dev_path: str = "/dev/cdrom", proc_root: Path = Path("/p
                             pids_to_kill.append((pid, _proc_starttime(pid, proc_root=proc)))
                     except (OSError, ValueError):
                         continue
+
+        if pids_to_kill:
+            logger.debug("Releasing drive locks on %s (pids=%s)", dev_path, [pid for pid, _ in pids_to_kill])
 
         for pid, _ in pids_to_kill:
             try:

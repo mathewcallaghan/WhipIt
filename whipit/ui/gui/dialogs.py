@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
 import shutil
 from pathlib import Path
@@ -25,19 +26,22 @@ from PyQt6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QRadioButton,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from whipit import __version__
-from whipit.config import UserPreferences, load_preferences, save_preferences
+from whipit.config import UserPreferences, get_log_dir, load_preferences, save_preferences
 from whipit.launcher import get_about_logo_path
 from whipit.models import JobManifest, TrackInfo
 from whipit.ui.base import (
@@ -1492,6 +1496,14 @@ class PreferencesDialog(QDialog):
         self.eject_chk.setChecked(self.prefs.auto_eject)
         hw_layout.addWidget(self.eject_chk)
 
+        self.debug_chk = QCheckBox("Enable Verbose Debug Logging (Writes temporary debug.log)")
+        self.debug_chk.setToolTip(
+            "Writes detailed diagnostic trace logs for multi-drive state changes and metadata\n"
+            "resolution to an ephemeral 5 MB rotating log file viewable in Help -> System Diagnostics."
+        )
+        self.debug_chk.setChecked(getattr(self.prefs, "debug_mode", False))
+        hw_layout.addWidget(self.debug_chk)
+
         layout.addWidget(hw_group)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -1551,6 +1563,7 @@ class PreferencesDialog(QDialog):
                 default_speed=self.speed_combo.currentData(),
                 offset_override=offset_override,
                 auto_eject=self.eject_chk.isChecked(),
+                debug_mode=self.debug_chk.isChecked(),
             )
         except Exception as exc:
             QMessageBox.warning(self, "Validation Error", f"Invalid preference values: {exc}")
@@ -1683,16 +1696,24 @@ class DiagnosticDialog(QDialog):
         header_layout.addWidget(desc_lbl)
         layout.addWidget(header_card)
 
-        self.text_box = QTextEdit()
-        self.text_box.setObjectName("diagnosticConsole")
-        self.text_box.setReadOnly(True)
-
         mono_font = QFont("Monospace")
         mono_font.setStyleHint(QFont.StyleHint.TypeWriter)
         mono_font.setPointSize(9)
+
+        self.tabs = QTabWidget()
+
+        # Tab 1: System Diagnostic Report
+        report_tab = QWidget()
+        report_layout = QVBoxLayout(report_tab)
+        report_layout.setContentsMargins(6, 6, 6, 6)
+        report_layout.setSpacing(8)
+
+        self.text_box = QTextEdit()
+        self.text_box.setObjectName("diagnosticConsole")
+        self.text_box.setReadOnly(True)
         self.text_box.setFont(mono_font)
         self.text_box.setHtml("<span style='color: #00E5FF;'>Initialising diagnostic inspector...</span>")
-        layout.addWidget(self.text_box, stretch=1)
+        report_layout.addWidget(self.text_box, stretch=1)
 
         btn_row = QHBoxLayout()
         self.copy_btn = QPushButton("📋 Copy Report")
@@ -1707,14 +1728,62 @@ class DiagnosticDialog(QDialog):
         self.hud_lbl = QLabel("Initializing...")
         self.hud_lbl.setObjectName("diagnosticSummaryHud")
         btn_row.addWidget(self.hud_lbl)
-
         btn_row.addStretch(1)
+        report_layout.addLayout(btn_row)
+        self.tabs.addTab(report_tab, "System Report")
 
+        # Tab 2: Ephemeral Debug Log Viewer
+        debug_tab = QWidget()
+        debug_layout = QVBoxLayout(debug_tab)
+        debug_layout.setContentsMargins(6, 6, 6, 6)
+        debug_layout.setSpacing(8)
+
+        self.debug_text_box = QTextEdit()
+        self.debug_text_box.setObjectName("debugLogConsole")
+        self.debug_text_box.setReadOnly(True)
+        self.debug_text_box.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self.debug_text_box.setFont(mono_font)
+        self.debug_text_box.setStyleSheet(
+            "background-color: #101014; color: #D4D4DC; border: 1px solid #33333C; "
+            "border-radius: 6px; padding: 10px;"
+        )
+        debug_layout.addWidget(self.debug_text_box, stretch=1)
+
+        debug_btn_row = QHBoxLayout()
+        self.copy_debug_btn = QPushButton("📋 Copy Debug Log")
+        self.copy_debug_btn.setToolTip("Copy session debug log to clipboard")
+        self.copy_debug_btn.clicked.connect(self._copy_debug_log)
+        debug_btn_row.addWidget(self.copy_debug_btn)
+
+        self.refresh_debug_btn = QPushButton("🔄 Refresh Log")
+        self.refresh_debug_btn.clicked.connect(self._load_debug_log)
+        debug_btn_row.addWidget(self.refresh_debug_btn)
+
+        self.clear_debug_btn = QPushButton("🗑 Clear Log")
+        self.clear_debug_btn.setToolTip("Truncate the active debug.log file")
+        self.clear_debug_btn.clicked.connect(self._clear_debug_log)
+        debug_btn_row.addWidget(self.clear_debug_btn)
+
+        self.debug_hud_lbl = QLabel("")
+        self.debug_hud_lbl.setStyleSheet(STYLE_SUBTITLE_MUTED)
+        debug_btn_row.addWidget(self.debug_hud_lbl)
+        debug_btn_row.addStretch(1)
+        debug_layout.addLayout(debug_btn_row)
+        self.tabs.addTab(debug_tab, "View Debug Log")
+
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        layout.addWidget(self.tabs, stretch=1)
+
+        bottom_row = QHBoxLayout()
+        bottom_row.addStretch(1)
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.accept)
-        btn_row.addWidget(close_btn)
-        layout.addLayout(btn_row)
+        bottom_row.addWidget(close_btn)
+        layout.addLayout(bottom_row)
 
+        self._load_debug_log()
         self._run_diagnostics()
 
     def _run_diagnostics(self) -> None:
@@ -1747,6 +1816,119 @@ class DiagnosticDialog(QDialog):
         self.hud_lbl.setStyleSheet(f"color: {status_color};")
         self.hud_lbl.setText(f"Checks: {ok_cnt} Passed  |  {warn_cnt} Warnings  |  {fail_cnt} Failed")
 
+    def _on_tab_changed(self, idx: int) -> None:
+        if idx == 1:
+            self._load_debug_log()
+
+    @staticmethod
+    def _debug_log_path() -> Path:
+        return get_log_dir() / "debug.log"
+
+    @staticmethod
+    def load_debug_log_tail(log_path: Path, max_bytes: int = 500_000) -> Tuple[str, int, bool]:
+        """Safely reads the trailing portion of debug.log in binary mode with UTF-8 replacement."""
+        size = log_path.stat().st_size
+        if size == 0:
+            return "Debug log is empty.", 0, False
+
+        with open(log_path, "rb") as fh:
+            truncated = size > max_bytes
+            if truncated:
+                fh.seek(size - max_bytes)
+            raw = fh.read()
+
+        text = raw.decode("utf-8", errors="replace")
+        if truncated and "\n" in text:
+            text = text.split("\n", 1)[1]
+        if truncated:
+            tail_kb = max_bytes // 1000
+            text = (
+                f"[Showing tail (~{tail_kb} KB) of {size / (1024 * 1024):.2f} MiB debug.log]\n"
+                + text
+            )
+        return text, size, truncated
+
+    def _load_debug_log(self) -> None:
+        log_path = self._debug_log_path()
+        if not log_path.exists():
+            self.debug_text_box.setPlainText(
+                "No debug.log found for the current session.\n\n"
+                "To record diagnostic traces, enable 'Enable Verbose Debug Logging' in "
+                "Edit -> Preferences (or launch with WHIPIT_DEBUG=1)."
+            )
+            self.debug_hud_lbl.setText("No active debug log")
+            return
+
+        try:
+            text, size, _ = self.load_debug_log_tail(log_path)
+            self.debug_text_box.setPlainText(text)
+            self.debug_text_box.moveCursor(QTextCursor.MoveOperation.End)
+            self.debug_hud_lbl.setText("0 bytes" if size == 0 else f"Size: {size / 1024:.1f} KB")
+        except OSError as exc:
+            self.debug_text_box.setPlainText(f"Failed reading debug log: {exc}")
+            self.debug_hud_lbl.setText("Read error")
+
+    def _copy_debug_log(self) -> None:
+        clipboard = QApplication.clipboard()
+        if not clipboard:
+            return
+        log_path = self._debug_log_path()
+        payload = ""
+        if log_path.exists():
+            try:
+                size = log_path.stat().st_size
+                if size <= 5_242_880:
+                    payload = log_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                payload = ""
+        if not payload:
+            payload = self.debug_text_box.toPlainText()
+        if payload:
+            clipboard.setText(payload)
+            self.debug_hud_lbl.setText("📋 Debug log copied to clipboard!")
+
+    def _clear_debug_log(self) -> None:
+        log_path = self._debug_log_path()
+        target_resolved = log_path.resolve(strict=False)
+        truncated_active = False
+
+        for handler in list(logging.getLogger().handlers):
+            base = getattr(handler, "baseFilename", None)
+            if not base:
+                continue
+            try:
+                if Path(base).resolve(strict=False) == target_resolved:
+                    handler.acquire()
+                    try:
+                        handler.flush()
+                        stream = getattr(handler, "stream", None)
+                        if stream is not None and not stream.closed:
+                            stream.seek(0)
+                            stream.truncate(0)
+                            stream.flush()
+                            truncated_active = True
+                    finally:
+                        handler.release()
+            except OSError:
+                pass
+
+        if not truncated_active and log_path.exists():
+            try:
+                with open(log_path, "w", encoding="utf-8"):
+                    pass
+            except OSError:
+                pass
+
+        backup = log_path.parent / "debug.log.1"
+        if backup.exists():
+            try:
+                backup.unlink()
+            except OSError:
+                pass
+
+        self._load_debug_log()
+        self.debug_hud_lbl.setText("Debug log cleared.")
+
     def _copy_to_clipboard(self) -> None:
         clipboard = QApplication.clipboard()
         payload = self.raw_report_text or self.text_box.toPlainText()
@@ -1758,3 +1940,88 @@ class DiagnosticDialog(QDialog):
 def show_diagnostic_dialog(parent: Optional[QWidget] = None, selected_device: Optional[str] = None) -> None:
     dlg = DiagnosticDialog(parent=parent, selected_device=selected_device)
     dlg.exec()
+
+
+class DebugLogWindow(QMainWindow):
+    """Standalone modeless window streaming live debug logs with auto-scroll and clipboard copy."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("WhipIt — Live Debug Console")
+        self.setWindowFlags(Qt.WindowType.Window)
+        self.setMinimumSize(640, 420)
+        self.resize(860, 560)
+
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+
+        toolbar = QHBoxLayout()
+        self.autoscroll_chk = QCheckBox("Auto-scroll")
+        self.autoscroll_chk.setChecked(True)
+        toolbar.addWidget(self.autoscroll_chk)
+        toolbar.addStretch(1)
+
+        copy_btn = QPushButton("📋 Copy Log")
+        copy_btn.setFixedWidth(110)
+        copy_btn.clicked.connect(self._copy_log)
+        toolbar.addWidget(copy_btn)
+
+        clear_btn = QPushButton("🗑 Clear")
+        clear_btn.setFixedWidth(80)
+        clear_btn.clicked.connect(self._clear_log)
+        toolbar.addWidget(clear_btn)
+        layout.addLayout(toolbar)
+
+        mono_font = QFont("Monospace")
+        mono_font.setStyleHint(QFont.StyleHint.TypeWriter)
+        mono_font.setPointSize(9)
+
+        self.text_edit = QPlainTextEdit()
+        self.text_edit.setObjectName("debugLogWindowConsole")
+        self.text_edit.setReadOnly(True)
+        self.text_edit.setMaximumBlockCount(3000)
+        self.text_edit.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self.text_edit.setFont(mono_font)
+        self.text_edit.setStyleSheet(
+            "background-color: #101014; color: #D4D4DC; border: 1px solid #33333C; "
+            "border-radius: 4px; padding: 6px;"
+        )
+        layout.addWidget(self.text_edit, stretch=1)
+        self.setCentralWidget(central)
+
+    def append_log_line(self, line: str) -> None:
+        sb = self.text_edit.verticalScrollBar()
+        at_bottom = sb is None or sb.value() >= max(0, sb.maximum() - 4)
+        should_scroll = bool(self.autoscroll_chk.isChecked() and at_bottom)
+
+        cursor = self.text_edit.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(line if line.endswith("\n") else f"{line}\n")
+        if should_scroll and sb is not None:
+            sb.setValue(sb.maximum())
+
+    def _copy_log(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self.text_edit.toPlainText())
+
+    def _clear_log(self) -> None:
+        self.text_edit.clear()
+
+    def load_initial_tail(self) -> None:
+        log_path = get_log_dir() / "debug.log"
+        if not log_path.exists():
+            return
+        try:
+            text, size, _ = DiagnosticDialog.load_debug_log_tail(log_path, max_bytes=200_000)
+            if size > 0:
+                self.text_edit.setPlainText(text)
+                sb = self.text_edit.verticalScrollBar()
+                if sb is not None:
+                    sb.setValue(sb.maximum())
+        except OSError:
+            pass

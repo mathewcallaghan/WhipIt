@@ -132,6 +132,7 @@ class UserPreferences(BaseModel):
     default_speed: Optional[int] = None
     offset_override: Optional[int] = None
     auto_eject: bool = True
+    debug_mode: bool = False
 
     @field_validator("flac_root", "opus_root", mode="after")
     @classmethod

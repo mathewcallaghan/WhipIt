@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from pathlib import Path
 from typing import List, Optional
@@ -32,6 +33,8 @@ from whipit.ui.base import LogLevel
 from whipit.ui.gui.adapter import GuiInteractionAdapter
 from whipit.workflow import RipWorkflowCoordinator
 
+logger = logging.getLogger(__name__)
+
 
 class StartupCheckWorker(QThread):
     checks_completed = pyqtSignal(bool, list, list, list)
@@ -47,6 +50,7 @@ class StartupCheckWorker(QThread):
         self.output_root = output_root
 
     def run(self) -> None:
+        logger.debug("StartupCheckWorker starting (output_root=%s)", self.output_root)
         try:
             MediaDialogInhibitor.restore_persisted_state()
             check_or_install_dependencies(interactive=True, ui=self.ui)
@@ -86,6 +90,13 @@ class StartupCheckWorker(QThread):
                 else:
                     preserved_jobs.append((manifest, status))
 
+            logger.debug(
+                "StartupCheckWorker completed (all_ok=%s missing=%s preserved=%d cleanup=%d)",
+                len(missing) == 0,
+                missing,
+                len(preserved_jobs),
+                len(cleanup_actions),
+            )
             self.checks_completed.emit(
                 len(missing) == 0,
                 missing,
@@ -93,6 +104,7 @@ class StartupCheckWorker(QThread):
                 cleanup_actions,
             )
         except Exception as exc:
+            logger.exception("StartupCheckWorker failed")
             self.checks_completed.emit(
                 False,
                 [],
@@ -133,10 +145,13 @@ class ResumeWorker(QThread):
         self.ui = ui_adapter
 
     def run(self) -> None:
+        logger.debug("ResumeWorker starting (job_id=%s)", self.job_id)
         try:
             ok, actions = self.coordinator.resume_publication(self.job_id, ui=self.ui)
         except Exception as exc:
+            logger.exception("ResumeWorker failed for job %s", self.job_id)
             ok, actions = False, [f"Resume publication failed: {exc}"]
+        logger.debug("ResumeWorker finished (job_id=%s ok=%s)", self.job_id, ok)
         self.resume_finished.emit(ok, actions)
 
 
@@ -156,10 +171,13 @@ class DiscardWorker(QThread):
         self.album_stem = album_stem
 
     def run(self) -> None:
+        logger.debug("DiscardWorker starting (job_id=%s)", self.job_id)
         try:
             ok, actions = self.coordinator.recover_job(self.job_id, discard_candidate=True)
         except Exception as exc:
+            logger.exception("DiscardWorker failed for job %s", self.job_id)
             ok, actions = False, [f"Discard error: {exc}"]
+        logger.debug("DiscardWorker finished (job_id=%s ok=%s)", self.job_id, ok)
         self.discard_finished.emit(ok, actions, self.album_stem)
 
 
@@ -171,12 +189,13 @@ class EjectWorker(QThread):
         self.device = device
 
     def run(self) -> None:
+        logger.debug("EjectWorker starting (device=%s)", self.device)
         try:
             import whipit.ui.gui.main_window as _mw
             eject_fn = getattr(_mw, "eject_drive", None) or eject_drive
             eject_fn(self.device)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("EjectWorker error on %s: %s", self.device, exc)
         self.eject_finished.emit(self.device)
 
 
@@ -188,6 +207,7 @@ class CloseWorker(QThread):
         self.device = device
 
     def run(self) -> None:
+        logger.debug("CloseWorker starting (device=%s)", self.device)
         try:
             import whipit.ui.gui.main_window as _mw
             close_fn = (
@@ -197,8 +217,8 @@ class CloseWorker(QThread):
                 or close_drive
             )
             close_fn(self.device)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("CloseWorker error on %s: %s", self.device, exc)
         self.close_finished.emit(self.device)
 
 
@@ -217,16 +237,25 @@ class CalibrationWorker(QThread):
         self.cancel_event = threading.Event()
 
     def cancel(self) -> None:
+        logger.debug("CalibrationWorker cancel requested (device=%s)", self.device)
         self.cancel_event.set()
         release_drive_locks(self.device)
 
     def run(self) -> None:
+        logger.debug("CalibrationWorker starting (device=%s)", self.device)
         try:
             from whipit.ripping.calibration import calibrate_drive
             res = calibrate_drive(self.device, ui=self.ui, cancel_event=self.cancel_event)
+            logger.debug(
+                "CalibrationWorker finished (device=%s status=%s offset=%s)",
+                self.device,
+                res.status.value,
+                res.offset,
+            )
             msg = f"Offset {res.offset:+d} stored" if res.success and res.offset is not None else "Calibration completed"
             self.calibration_finished.emit(res.success, res.offset, msg)
         except Exception as exc:
+            logger.exception("CalibrationWorker failed on %s", self.device)
             self.calibration_finished.emit(False, None, f"Calibration failed: {exc}")
 
 
@@ -255,9 +284,17 @@ class ReleaseDetailsWorker(QThread):
         self._cancelled = False
 
     def cancel(self) -> None:
+        logger.debug("ReleaseDetailsWorker cancel requested (mbid=%s)", self.mbid)
         self._cancelled = True
 
     def run(self) -> None:
+        logger.debug(
+            "ReleaseDetailsWorker starting (mbid=%s expected_tracks=%s disc_number=%s disc_id=%s)",
+            self.mbid,
+            self.expected_tracks,
+            self.disc_number,
+            self.disc_id,
+        )
         try:
             details = fetch_release_details(
                 self.mbid,
@@ -268,6 +305,14 @@ class ReleaseDetailsWorker(QThread):
                 disc_number=self.disc_number,
                 disc_id=self.disc_id,
             )
+            logger.debug(
+                "ReleaseDetailsWorker resolved (mbid=%s tracks=%d disc=%s/%s cancelled=%s)",
+                self.mbid,
+                len(details.tracks),
+                details.disc_number,
+                details.total_discs,
+                self._cancelled,
+            )
             if not self._cancelled:
                 self.details_found.emit(
                     self.mbid,
@@ -276,8 +321,8 @@ class ReleaseDetailsWorker(QThread):
                     details.disc_number,
                     details.total_discs,
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("ReleaseDetailsWorker failed for %s: %s", self.mbid, exc)
 
 
 class IdentifyWorker(QThread):
@@ -290,10 +335,12 @@ class IdentifyWorker(QThread):
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
+        logger.debug("IdentifyWorker cancel requested (device=%s)", self.device)
         self._cancel_event.set()
         release_drive_locks(self.device)
 
     def run(self) -> None:
+        logger.debug("IdentifyWorker starting (device=%s)", self.device)
         try:
             release_drive_locks(self.device)
             try:
@@ -306,7 +353,15 @@ class IdentifyWorker(QThread):
             except TypeError:
                 result = inspect_disc(self.device, timeout=120.0, output_callback=self.line_received.emit)
         except Exception as exc:
+            logger.exception("IdentifyWorker failed on %s", self.device)
             result = DiscInspectionResult(success=False, error_message=f"Inspection failed: {exc}")
+        logger.debug(
+            "IdentifyWorker finished (device=%s success=%s cancelled=%s mbid=%s)",
+            self.device,
+            result.success,
+            self._cancel_event.is_set(),
+            result.mbid,
+        )
         if not self._cancel_event.is_set():
             self.inspection_completed.emit(result)
 
@@ -321,17 +376,21 @@ class CoverArtWorker(QThread):
         self._cancelled = False
 
     def cancel(self) -> None:
+        logger.debug("CoverArtWorker cancel requested (mbid=%s)", self.mbid)
         self._cancelled = True
 
     def run(self) -> None:
+        logger.debug("CoverArtWorker starting (mbid=%s alternates=%d)", self.mbid, len(self.alternate_mbids))
         try:
             art_path = fetch_cover_art_from_caa(self.mbid, alternate_mbids=self.alternate_mbids)
+            logger.debug("CoverArtWorker finished (mbid=%s found=%s cancelled=%s)", self.mbid, bool(art_path), self._cancelled)
             if not self._cancelled:
                 if art_path and art_path.exists():
                     self.cover_found.emit(self.mbid, str(art_path))
                 else:
                     self.cover_failed.emit(self.mbid)
-        except Exception:
+        except Exception as exc:
+            logger.debug("CoverArtWorker failed for %s: %s", self.mbid, exc)
             if not self._cancelled:
                 self.cover_failed.emit(self.mbid)
 
@@ -386,10 +445,21 @@ class RipWorker(QThread):
         if self.coordinator:
             active_dev = self.coordinator._active_device()
             self.coordinator.cancel()
+        logger.debug("RipWorker cancel requested (requested=%s active=%s)", self.requested_device, active_dev)
         if active_dev:
             release_drive_locks(active_dev)
 
     def run(self) -> None:
+        logger.debug(
+            "RipWorker starting (device=%s speed=%s offset=%s release_id=%s generate_opus=%s bitrate=%s max_retries=%s)",
+            self.requested_device,
+            self.speed,
+            self.manual_offset,
+            self.release_id,
+            self.generate_opus,
+            self.opus_bitrate,
+            self.max_retries,
+        )
         try:
             with suppress_media_dialogs(self.requested_device, ui=self.ui):
                 selected_device = resolve_optical_drive(self.requested_device, ui=self.ui)
@@ -421,6 +491,13 @@ class RipWorker(QThread):
                     unknown_disc=self.unknown_disc,
                     overwrite=self.overwrite,
                 )
+                logger.debug(
+                    "RipWorker workflow completed (device=%s job=%s result=%s cancelled=%s)",
+                    selected_device,
+                    self.coordinator.job_id,
+                    result.value,
+                    self.cancel_event.is_set(),
+                )
 
                 if self.cancel_event.is_set() or result == WorkflowResult.ABORTED:
                     msg = "Rip cancelled by user." if self.cancel_event.is_set() else "Workflow completed with errors or was aborted."
@@ -446,6 +523,7 @@ class RipWorker(QThread):
                     else:
                         self.workflow_finished.emit(True, f"Archive committed to {parent_dir}{spd_txt}")
         except Exception as exc:
+            logger.exception("Unhandled RipWorker error on %s", self.requested_device)
             self.ui.on_log(LogLevel.ERROR, f"Unhandled worker error: {exc}")
             self.workflow_finished.emit(False, f"Error: {exc}")
 

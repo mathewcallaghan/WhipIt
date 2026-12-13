@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import re
@@ -41,6 +42,8 @@ from whipit.ui.base import (
     NullInteractionAdapter,
     UserInteractionPort,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class CalibrationStatus(str, Enum):
@@ -95,6 +98,7 @@ def _run_whipper_streaming(
     """Executes a whipper command in a new process group, streaming output asynchronously with non-blocking cancel."""
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    logger.debug("Running calibration command: cmd=%s dev=%s", cmd, dev_path)
 
     proc = subprocess.Popen(
         cmd,

@@ -9,10 +9,17 @@ import sys
 import threading
 import traceback
 from collections.abc import Sequence
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from whipit import __version__
+
+if TYPE_CHECKING:
+    from whipit.config import UserPreferences
+
+DEBUG_LOG_MAX_BYTES = 5_000_000
+DEBUG_LOG_BACKUP_COUNT = 1
 
 
 def _install_excepthooks() -> None:
@@ -24,15 +31,78 @@ def _install_excepthooks() -> None:
         threading.excepthook = lambda a: _hook(a.exc_type, a.exc_value, a.exc_traceback)
 
 
-def _configure_logging(level_name: Optional[str] = None) -> None:
-    lvl = (level_name or os.environ.get("WHIPIT_LOG_LEVEL", "INFO")).upper()
-    numeric_level = getattr(logging, lvl, logging.INFO)
+def _configure_logging(
+    level_name: Optional[str] = None,
+    prefs: Optional[UserPreferences] = None,
+    reset_file: bool = True,
+) -> None:
+    from whipit.config import get_log_dir, load_preferences
+
+    active_prefs = prefs if prefs is not None else load_preferences()
+    env_level = os.environ.get("WHIPIT_LOG_LEVEL", "").strip().upper()
+    explicit_lvl = (level_name or env_level).upper()
+    is_debug = (
+        bool(getattr(active_prefs, "debug_mode", False))
+        or os.environ.get("WHIPIT_DEBUG") == "1"
+        or explicit_lvl == "DEBUG"
+    )
+
+    if is_debug:
+        numeric_level = logging.DEBUG
+    elif explicit_lvl:
+        numeric_level = getattr(logging, explicit_lvl, logging.INFO)
+    else:
+        numeric_level = logging.INFO
+
+    log_fmt = "%(asctime)s.%(msecs)03d [%(levelname)s] [%(threadName)s] [%(name)s]: %(message)s"
+    log_datefmt = "%Y-%m-%d %H:%M:%S"
     logging.basicConfig(
         level=numeric_level,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        format=log_fmt,
+        datefmt=log_datefmt,
         force=True,
     )
-    logging.getLogger().setLevel(numeric_level)
+    root_logger = logging.getLogger()
+    root_logger.setLevel(numeric_level)
+
+    if is_debug:
+        try:
+            log_dir = get_log_dir()
+            debug_log_path = log_dir / "debug.log"
+            if reset_file:
+                for p in (debug_log_path, log_dir / "debug.log.1"):
+                    if p.exists():
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+            if not debug_log_path.exists():
+                fd = os.open(debug_log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+                os.close(fd)
+            else:
+                try:
+                    os.chmod(debug_log_path, 0o600)
+                except OSError:
+                    pass
+
+            file_handler = RotatingFileHandler(
+                debug_log_path,
+                maxBytes=DEBUG_LOG_MAX_BYTES,
+                backupCount=DEBUG_LOG_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            file_handler.setLevel(logging.DEBUG)
+            file_handler.setFormatter(logging.Formatter(log_fmt, datefmt=log_datefmt))
+            file_handler._whipit_debug_handler = True  # type: ignore[attr-defined]
+            root_logger.addHandler(file_handler)
+            root_logger.debug(
+                "Debug logging initialized (version=%s, file=%s, reset=%s)",
+                __version__,
+                debug_log_path,
+                reset_file,
+            )
+        except OSError as exc:
+            root_logger.warning("Could not initialize ephemeral debug log: %s", exc)
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:

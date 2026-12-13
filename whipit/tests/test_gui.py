@@ -640,3 +640,62 @@ def test_inspect_disc_and_drive_panel_distinguish_musicbrainz_outage_from_uncata
     assert "try Identify Disc again later" in panel.phase_detail_lbl.text()
     assert "MusicBrainz Unavailable" in panel.album_title_lbl.text()
     assert len(shown) == 1 and shown[0][1] == "MusicBrainz Unavailable"
+
+
+def test_standalone_debug_window_modeless_operation_and_lifecycle(
+    qapp,
+    temp_env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+    import threading
+
+    from whipit.ui.gui.app import _configure_logging
+    from whipit.ui.gui.dialogs import DebugLogWindow
+
+    monkeypatch.setattr("whipit.ui.gui.main_window.get_drives_with_hardware_ids", lambda: [])
+    w = MainWindow()
+    try:
+        # Standalone window is not opened initially when debug_mode=False
+        assert w._debug_window is None
+
+        # Explicit open_debug_window opens an independent modeless window
+        w.open_debug_window()
+        assert isinstance(w._debug_window, DebugLogWindow)
+        assert w._debug_window.isVisible() is True
+        # Main window remains fully responsive and enabled
+        assert w.isEnabled() is True
+
+        # Background thread logger.debug streams live without locking UI
+        t = threading.Thread(target=lambda: logging.getLogger("whipit.test.standalone").debug("bg-standalone-trace-1"))
+        t.start()
+        t.join(timeout=2.0)
+        qapp.processEvents()
+        assert "bg-standalone-trace-1" in w._debug_window.text_edit.toPlainText()
+
+        # Clipboard copy and clear operate cleanly
+        w._debug_window._copy_log()
+        cb = qapp.clipboard()
+        if cb is not None:
+            assert "bg-standalone-trace-1" in cb.text()
+
+        w._debug_window._clear_log()
+        assert w._debug_window.text_edit.toPlainText() == ""
+
+        # Enabling debug_mode in preferences auto-launches or syncs window
+        updated_prefs = UserPreferences(debug_mode=True)
+        _configure_logging(prefs=updated_prefs, reset_file=True)
+        w._ensure_debug_log_handler()
+        w._apply_preferences(updated_prefs)
+        assert w._debug_window.isVisible() is True
+
+        # Disabling debug_mode hides the window
+        w._apply_preferences(UserPreferences(debug_mode=False))
+        assert w._debug_window.isHidden() is True
+    finally:
+        w.close()
+        w.deleteLater()
+        qapp.processEvents()
+        # Logging after close must be clean and not raise deleted QObject errors
+        logging.getLogger("whipit.test.standalone").debug("post-close-safe")
+        _configure_logging(prefs=UserPreferences(debug_mode=False))

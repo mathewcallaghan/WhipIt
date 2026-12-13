@@ -29,6 +29,24 @@ logger = logging.getLogger(__name__)
 DEFAULT_PROMPT_TIMEOUT = 3600.0
 
 
+def _safe_repr(obj: Any, max_len: int = 240) -> str:
+    try:
+        txt = repr(obj)
+    except Exception as exc:
+        return f"<unrepresentable {type(obj).__name__}: {exc}>"
+    if len(txt) > max_len:
+        return txt[:max_len] + "..."
+    return txt
+
+
+def _summarize_payload(payload: Any) -> str:
+    if isinstance(payload, list) and payload and isinstance(payload[0], ReleaseOption):
+        mbids = ", ".join(r.mbid for r in payload[:5])
+        extra = f", +{len(payload) - 5} more" if len(payload) > 5 else ""
+        return f"[{len(payload)} ReleaseOption(s): {mbids}{extra}]"
+    return _safe_repr(payload)
+
+
 class PromptRequest:
     def __init__(self, prompt_type: str, payload: Any = None):
         self.prompt_type = prompt_type
@@ -88,10 +106,12 @@ class GuiInteractionAdapter(UserInteractionPort):
         """Unblocks all worker threads waiting on UI modal prompts immediately with safe defaults."""
         self._shutdown_evt.set()
         with self._requests_lock:
+            pending_count = len(self._active_requests)
             for req in self._active_requests:
                 default_cancel = self._default_for_prompt(req.prompt_type)
                 req.resolve(default_cancel)
             self._active_requests.clear()
+        logger.debug("GuiInteractionAdapter shutdown completed (unblocked=%d prompt(s))", pending_count)
 
     def _request_from_main_thread(
         self,
@@ -101,7 +121,17 @@ class GuiInteractionAdapter(UserInteractionPort):
     ) -> Any:
         default_cancel = self._default_for_prompt(prompt_type)
         if self._shutdown_evt.is_set():
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("[%s] Prompt skipped (adapter shut down); default=%s", prompt_type, _safe_repr(default_cancel))
             return default_cancel
+
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "[%s] Prompting UI via main thread (payload=%s, timeout=%.1fs)",
+                prompt_type,
+                _summarize_payload(payload),
+                timeout,
+            )
 
         request = PromptRequest(prompt_type, payload)
         with self._requests_lock:
@@ -118,10 +148,19 @@ class GuiInteractionAdapter(UserInteractionPort):
                     return default_cancel
                 try:
                     res = request.reply_queue.get(timeout=min(0.15, max(0.01, remaining)))
-                    return res if res is not None else default_cancel
+                    resolved = res if res is not None else default_cancel
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug("[%s] UI prompt resolved with response=%s", prompt_type, _safe_repr(resolved))
+                    return resolved
                 except queue.Empty:
                     continue
             request.resolve(default_cancel)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "[%s] UI prompt aborted by shutdown; default=%s",
+                    prompt_type,
+                    _safe_repr(default_cancel),
+                )
             return default_cancel
         finally:
             with self._requests_lock:
@@ -149,18 +188,26 @@ class GuiInteractionAdapter(UserInteractionPort):
         return None
 
     def on_log(self, level: LogLevel, message: str) -> None:
+        if logger.isEnabledFor(logging.DEBUG):
+            clean = message.strip()
+            if clean:
+                logger.debug("[UI %s] %s", level.value, clean)
         self.signaler.log_emitted.emit(level, message)
 
     def on_state_changed(self, state: WorkflowState, manifest: JobManifest) -> None:
+        logger.debug("Adapter state_changed: job=%s state=%s", manifest.job_id, state.value)
         self.signaler.state_changed.emit(state, manifest)
 
     def on_whipper_output(self, line: str) -> None:
         self.signaler.whipper_output.emit(line)
 
     def on_whipper_event(self, event: Any) -> None:
+        if logger.isEnabledFor(logging.DEBUG) and type(event).__name__ not in ("TrackProgressEvent", "SectorFixupEvent"):
+            logger.debug("Adapter whipper_event: %s", _safe_repr(event))
         self.signaler.whipper_event.emit(event)
 
     def on_active_device_changed(self, old_device: str, new_device: str) -> None:
+        logger.debug("Adapter active_device_changed: %s -> %s", old_device, new_device)
         self.signaler.active_device_changed.emit(old_device, new_device)
 
     def on_transcode_progress(self, completed: int, total: int, track_name: str, success: bool) -> None:

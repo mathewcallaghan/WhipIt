@@ -218,6 +218,15 @@ class StageMetadataService:
             new_fname = fn_fmt(t_num, track_artist, track_title)
             new_path = stage_flac / new_fname
             old_name = f.name
+            logger.debug(
+                "Track %02d normalize: src=%r -> dst=%r (track_artist=%r, title=%r, apply_tags=%s)",
+                t_num,
+                old_name,
+                new_fname,
+                track_artist,
+                track_title,
+                apply_tags,
+            )
             if new_path != f:
                 if new_path.exists():
                     stem_raw = Path(new_fname).stem
@@ -490,6 +499,19 @@ class StageMetadataService:
             or getattr(metadata, "clear_musicbrainz_release_id", False)
         )
 
+        logger.debug(
+            "Staging candidate metadata: raw=(artist=%r, album=%r) target=(artist=%r, album=%r, disc=%s/%s) "
+            "has_custom=%s strip_grouping=%s grouping_updates=%s",
+            raw_tag_artist,
+            raw_tag_album,
+            metadata.artist,
+            metadata.album,
+            metadata.disc_number,
+            metadata.total_discs,
+            has_custom_meta,
+            strip_grouping,
+            grouping_updates,
+        )
         if has_custom_meta:
             ui.on_log(LogLevel.INFO, "Applying normalized metadata tags to candidate FLAC tracks...")
             self.normalize_candidate_tracks(

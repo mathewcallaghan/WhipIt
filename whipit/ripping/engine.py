@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import threading
 import time
@@ -40,6 +41,8 @@ from whipit.ui.base import (
     NullInteractionAdapter,
     UserInteractionPort,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -394,6 +397,14 @@ class RippingEngine:
                             err_choice = self.ui.prompt_extraction_error(self.device_path, drives_with_hw)
                 if not err_choice or not getattr(err_choice, "action", None):
                     err_choice = ExtractionErrorChoice(ExtractionErrorAction.ABORT)
+                logger.debug(
+                    "[RippingEngine] Recovery action chosen on %s: action=%s selected_device=%s stalled=%s stalled_track=%s",
+                    self.device_path,
+                    err_choice.action.value,
+                    err_choice.selected_device,
+                    is_stall,
+                    stalled_tr_arg,
+                )
 
                 if err_choice.action == ExtractionErrorAction.RETRY_SLOW_4X:
                     last_stalled_track = None

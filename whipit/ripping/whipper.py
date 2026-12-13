@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import re
@@ -20,6 +21,8 @@ from typing import Callable, Collection, List, Optional
 
 from whipit.audio.metadata import _MBID_RE
 from whipit.config import release_drive_locks
+
+logger = logging.getLogger(__name__)
 
 MAX_DIAGNOSTIC_LINES = 2_000
 MAX_TRACEBACK_LINES = 500
@@ -155,6 +158,12 @@ class WhipperStreamParser:
                 code = int(m_tick.group(1))
                 sector = int(m_tick.group(3))
                 if code in (2, 3, 7, 8, 9):
+                    logger.debug(
+                        "[WhipperStreamParser] Sector fixup tick: track=%s severity=retry code=%d sector=%d",
+                        self.current_track,
+                        code,
+                        sector,
+                    )
                     return SectorFixupEvent(
                         track=self.current_track,
                         severity="retry",
@@ -162,6 +171,12 @@ class WhipperStreamParser:
                         sector=sector,
                     )
                 if code >= 4:
+                    logger.debug(
+                        "[WhipperStreamParser] Sector fixup tick: track=%s severity=error code=%d sector=%d",
+                        self.current_track,
+                        code,
+                        sector,
+                    )
                     return SectorFixupEvent(
                         track=self.current_track,
                         severity="error",
@@ -241,6 +256,8 @@ class WhipperStreamParser:
         )
         if m_prog:
             self.tracks_started = True
+            prev_track = self.current_track
+            prev_try = self.current_try
             t_num = int(m_prog.group(2))
             t_tot = int(m_prog.group(3))
             if m_prog.group(4):
@@ -249,6 +266,15 @@ class WhipperStreamParser:
                 self.current_try = 1
                 self.last_retry_reason = None
             self.current_track = t_num
+            if self.current_try > 1 and (prev_track != t_num or prev_try != self.current_try):
+                logger.debug(
+                    "[WhipperStreamParser] Track retry progress: track=%d/%d try=%d/%d reason=%r",
+                    t_num,
+                    t_tot,
+                    self.current_try,
+                    self.max_tries,
+                    self.last_retry_reason,
+                )
             m_spd = re.search(r"(?:@|\b)\s*([\d.]+)\s*[xX]\b", clean)
             speed_val = float(m_spd.group(1)) if m_spd else None
             return TrackProgressEvent(
@@ -280,6 +306,15 @@ class WhipperStreamParser:
                     self.last_retry_reason = None
                 self.current_track = t_num
                 self.current_try = try_num
+                if try_num > 1:
+                    logger.debug(
+                        "[WhipperStreamParser] Track retry header: track=%d/%d try=%d/%d reason=%r",
+                        t_num,
+                        t_tot,
+                        try_num,
+                        self.max_tries,
+                        self.last_retry_reason,
+                    )
                 return TrackProgressEvent(
                     phase="Ripping",
                     current_track=t_num,
@@ -455,12 +490,23 @@ class WhipperRunner:
             p.write_text(script, encoding="utf-8")
             p.chmod(0o700)
         self.wrap_dir = wrap_path
+        logger.debug(
+            "[WhipperRunner] Speed wrapper ready (dir=%s speed=%s skip_tracks=%s)",
+            wrap_path,
+            self.speed,
+            skip_list,
+        )
         return wrap_path
 
     def cancel(self) -> None:
         if self._cancel_event is not None:
             self._cancel_event.set()
         proc = self.active_proc
+        logger.debug(
+            "[WhipperRunner] Cancel requested (device=%s active_pid=%s)",
+            self.target_device,
+            proc.pid if proc else None,
+        )
         if proc and proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -592,6 +638,7 @@ class WhipperRunner:
                     break
                 if effective_cancel.is_set():
                     if proc and proc.poll() is None:
+                        logger.debug("[WhipperRunner] Cancel watcher sending SIGTERM to pgid=%s", proc.pid)
                         try:
                             os.killpg(proc.pid, signal.SIGTERM)
                         except (ProcessLookupError, OSError):
@@ -604,6 +651,7 @@ class WhipperRunner:
                             time.sleep(0.05)
 
                         if proc.poll() is None and not watcher_stop.is_set():
+                            logger.debug("[WhipperRunner] Cancel watcher escalating to SIGKILL for pgid=%s", proc.pid)
                             try:
                                 os.killpg(proc.pid, signal.SIGKILL)
                             except (ProcessLookupError, OSError):
@@ -624,6 +672,15 @@ class WhipperRunner:
                         os.close(full_fd)
                         raise
 
+                logger.debug(
+                    "[WhipperRunner] Spawning whipper: device=%s speed=%s offset=%s max_retries=%s cmd=%s cwd=%s",
+                    self.target_device,
+                    self.speed,
+                    offset,
+                    self.max_retries,
+                    cmd,
+                    stage_dir,
+                )
                 proc = subprocess.Popen(
                     cmd,
                     cwd=stage_dir,
@@ -661,6 +718,10 @@ class WhipperRunner:
                     nonlocal metadata_missing, no_cd, toc_read_error, capturing_traceback, last_error_reason
                     is_progress_tick = line_text.startswith("##:")
                     if not is_progress_tick:
+                        if logger.isEnabledFor(logging.DEBUG):
+                            clean_out = line_text.rstrip()
+                            if clean_out:
+                                logger.debug("[whipper %s] %s", self.target_device, clean_out)
                         log_file.write(line_text)
                         log_file.flush()
                         if full_log_file is not None:
@@ -727,6 +788,13 @@ class WhipperRunner:
                             warned_stall = True
                             wchan = self._get_active_wchan()
                             cur_track = self.parser.current_track
+                            logger.debug(
+                                "[WhipperRunner] Stall warning threshold reached (%.1fs on track=%s, device=%s, wchan=%s)",
+                                idle_sec,
+                                cur_track,
+                                self.target_device,
+                                wchan,
+                            )
                             if self.event_callback:
                                 self.event_callback(
                                     DriveStallEvent(
@@ -742,6 +810,12 @@ class WhipperRunner:
                             )
                         if idle_sec >= self.stall_timeout_seconds:
                             was_stalled = True
+                            logger.debug(
+                                "[WhipperRunner] Stall timeout reached (%.1fs on track=%s, device=%s). Terminating subprocess.",
+                                idle_sec,
+                                self.parser.current_track,
+                                self.target_device,
+                            )
                             self.output_callback(
                                 f"\n[ERROR] Optical drive stopped responding after {int(idle_sec)}s. Initiating recovery...\n"
                             )
@@ -789,8 +863,24 @@ class WhipperRunner:
             else:
                 last_error_reason = "Optical drive stopped responding (read stall)."
 
+        rc_val = proc.returncode if proc and proc.returncode is not None else (-1 if was_cancelled else 1)
+        logger.debug(
+            "[WhipperRunner] Finished device=%s rc=%s stalled=%s stalled_track=%s cancelled=%s "
+            "is_cdr=%s metadata_missing=%s no_cd=%s toc_read_error=%s offset_unconfigured=%s reason=%r",
+            self.target_device,
+            rc_val,
+            stalled_flag,
+            stalled_track,
+            was_cancelled,
+            is_cdr,
+            metadata_missing,
+            no_cd,
+            toc_read_error,
+            offset_unconfigured,
+            last_error_reason,
+        )
         return WhipperResult(
-            returncode=proc.returncode if proc and proc.returncode is not None else (-1 if was_cancelled else 1),
+            returncode=rc_val,
             stdout=out_text,
             stderr="",
             log_file=log_path,

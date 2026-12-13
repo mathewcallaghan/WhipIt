@@ -95,6 +95,60 @@ def test_knoppix_diagnostic_html_formatter_and_dialog(monkeypatch):
         dlg.deleteLater()
 
 
+def test_diagnostic_dialog_debug_log_viewer_and_inplace_clear(temp_env, monkeypatch):
+    import logging
+
+    import pytest
+
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.config import UserPreferences, get_log_dir
+    from whipit.ui.gui.app import _configure_logging
+    from whipit.ui.gui.dialogs import DiagnosticDialog
+
+    _ = QApplication.instance() or QApplication([])
+    monkeypatch.setattr("whipit.ui.gui.dialogs._DiagWorker.start", lambda self: None)
+
+    log_dir = get_log_dir()
+    debug_log = log_dir / "debug.log"
+
+    # 1. Missing debug.log displays informative guidance
+    dlg_empty = DiagnosticDialog(parent=None, selected_device="/dev/sr0")
+    try:
+        assert "No debug.log found" in dlg_empty.debug_text_box.toPlainText()
+    finally:
+        dlg_empty.deleteLater()
+
+    # 2. Active RotatingFileHandler writes, viewer displays, and Clear truncates in-place
+    try:
+        _configure_logging(prefs=UserPreferences(debug_mode=True), reset_file=True)
+        test_logger = logging.getLogger("whipit.test.viewer")
+        test_logger.debug("initial-diagnostic-trace")
+
+        dlg = DiagnosticDialog(parent=None, selected_device="/dev/sr0")
+        try:
+            assert "initial-diagnostic-trace" in dlg.debug_text_box.toPlainText()
+            dlg._copy_debug_log()
+            cb = QApplication.clipboard()
+            if cb:
+                assert "initial-diagnostic-trace" in cb.text()
+
+            dlg._clear_debug_log()
+            assert dlg.debug_hud_lbl.text() == "Debug log cleared."
+            assert debug_log.exists()
+            assert debug_log.stat().st_size == 0
+
+            # Subsequent log entries still land in debug.log (open fd not unlinked)
+            test_logger.debug("post-clear-trace")
+            dlg._load_debug_log()
+            assert "post-clear-trace" in dlg.debug_text_box.toPlainText()
+        finally:
+            dlg.deleteLater()
+    finally:
+        _configure_logging(prefs=UserPreferences(debug_mode=False))
+
+
 def test_check_api_endpoint_user_agent_and_502_outage_message(monkeypatch):
     import urllib.error
 
@@ -119,3 +173,148 @@ def test_check_api_endpoint_user_agent_and_502_outage_message(monkeypatch):
     ok_502, msg_502 = _check_api_endpoint("https://musicbrainz.org/ws/2/discid/abc", ("musicbrainz.org",))
     assert ok_502 is False
     assert "HTTP 502" in msg_502
+
+
+def test_gui_adapter_debug_logging_from_background_thread(caplog) -> None:
+    import logging
+    import threading
+
+    import pytest
+
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.models import ReleaseOption, TrackInfo
+    from whipit.ui.gui.adapter import GuiInteractionAdapter, _summarize_payload
+
+    _ = QApplication.instance() or QApplication([])
+
+    class BrokenRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("boom repr")
+
+    assert "unrepresentable BrokenRepr" in _summarize_payload(BrokenRepr())
+    releases = [
+        ReleaseOption(
+            mbid="11111111-2222-3333-4444-555555555555",
+            title="Album",
+            tracks=[TrackInfo(number=i, title=f"Track {i}") for i in range(1, 15)],
+        )
+    ]
+    summary = _summarize_payload(releases)
+    assert "1 ReleaseOption(s)" in summary
+    assert "Track 14" not in summary
+
+    adapter = GuiInteractionAdapter()
+    adapter.signaler.prompt_requested.connect(lambda req: req.resolve(True))
+
+    results: list[bool] = []
+    with caplog.at_level(logging.DEBUG, logger="whipit.ui.gui.adapter"):
+        t = threading.Thread(target=lambda: results.append(adapter.prompt_unknown_disc()))
+        t.start()
+        while t.is_alive():
+            QApplication.processEvents()
+            t.join(timeout=0.02)
+        adapter.shutdown()
+
+    assert results == [True]
+    messages = [r.message for r in caplog.records]
+    assert any("Prompting UI via main thread" in m and "prompt_unknown_disc" in m for m in messages)
+    assert any("UI prompt resolved with response=True" in m for m in messages)
+    assert any("GuiInteractionAdapter shutdown completed" in m for m in messages)
+
+
+def test_whipper_runner_debug_logging_for_stall_and_cmd(tmp_path, monkeypatch, caplog) -> None:
+    import logging
+    import os
+    import sys
+
+    from whipit.ripping.whipper import WhipperRunner
+
+    tmp_bin = tmp_path / "bin"
+    tmp_bin.mkdir()
+    (tmp_bin / "cd-paranoia").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (tmp_bin / "cd-paranoia").chmod(0o755)
+    fake_whipper = tmp_bin / "whipper"
+    fake_whipper.write_text(
+        f"#!{sys.executable}\n"
+        "import time\n"
+        "print('INFO:whipper.command.cd:ripping track 2 of 5: 02. Track.flac', flush=True)\n"
+        "time.sleep(5)\n",
+        encoding="utf-8",
+    )
+    fake_whipper.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{tmp_bin}:{os.environ.get('PATH', '')}")
+    monkeypatch.setattr("whipit.ripping.whipper.release_drive_locks", lambda dev: None)
+
+    runner = WhipperRunner(
+        tmp_path / "cache",
+        target_device="/dev/sr0",
+        stall_warn_seconds=0.15,
+        stall_timeout_seconds=0.45,
+        output_callback=lambda _line: None,
+    )
+    stage_dir = tmp_path / "stage"
+
+    with caplog.at_level(logging.DEBUG, logger="whipit.ripping.whipper"):
+        res = runner.run_rip(stage_dir)
+
+    assert res.stalled is True
+    msgs = [r.message for r in caplog.records]
+    assert any("Spawning whipper:" in m and "/dev/sr0" in m for m in msgs)
+    assert any("[whipper /dev/sr0]" in m and "ripping track 2 of 5" in m for m in msgs)
+    assert any("Stall warning threshold reached" in m for m in msgs)
+    assert any("Stall timeout reached" in m for m in msgs)
+
+
+def test_load_debug_log_tail_handles_large_files_and_invalid_utf8(tmp_path) -> None:
+    import pytest
+
+    pytest.importorskip("PyQt6")
+    from whipit.ui.gui.dialogs import DiagnosticDialog
+
+    log_path = tmp_path / "debug.log"
+    head_line = b"OLD_HEADER_LINE\n"
+    filler = (b"2026-12-13 12:00:00.000 [DEBUG] [Main] [test]: trace line payload\n") * 12_000
+    invalid_utf8_tail = b"LAST_LINE_INVALID_\xff\xfe_END\n"
+    log_path.write_bytes(head_line + filler + invalid_utf8_tail)
+
+    text, size, truncated = DiagnosticDialog.load_debug_log_tail(log_path, max_bytes=500_000)
+    assert truncated is True
+    assert size > 500_000
+    assert "OLD_HEADER_LINE" not in text
+    assert "Showing tail (~500 KB)" in text
+    assert "LAST_LINE_INVALID_\ufffd\ufffd_END" in text
+
+
+def test_worker_debug_logging_records_lifecycle_and_exceptions(monkeypatch, caplog) -> None:
+    import logging
+
+    import pytest
+
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.ui.gui.worker import IdentifyWorker
+
+    _ = QApplication.instance() or QApplication([])
+    monkeypatch.setattr("whipit.ui.gui.worker.release_drive_locks", lambda dev: None)
+    monkeypatch.setattr(
+        "whipit.ui.gui.worker.inspect_disc",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("Simulated probe failure")),
+    )
+
+    worker = IdentifyWorker("/dev/sr0")
+    emitted = []
+    worker.inspection_completed.connect(emitted.append)
+
+    with caplog.at_level(logging.DEBUG, logger="whipit.ui.gui.worker"):
+        worker.run()
+
+    assert len(emitted) == 1
+    assert emitted[0].success is False
+    msgs = [r.message for r in caplog.records]
+    assert any("IdentifyWorker starting" in m for m in msgs)
+    assert any("IdentifyWorker failed on /dev/sr0" in m for m in msgs)
+    assert any("IdentifyWorker finished" in m for m in msgs)

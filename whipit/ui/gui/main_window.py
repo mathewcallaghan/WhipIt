@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import copy
+import logging
 import re
 import shlex
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QProcess, Qt, QThread, QTimer
+from PyQt6.QtCore import QObject, QProcess, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QGuiApplication, QIcon, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
@@ -55,6 +56,7 @@ from whipit.ui.gui.dialogs import (
     prompt_restart_dialog,
     prompt_unconfigured_offset_dialog,
     show_about_dialog,
+    DebugLogWindow,
     show_diagnostic_dialog,
     show_message_dialog,
 )
@@ -79,6 +81,8 @@ from whipit.ui.gui.worker import (
     StartupCheckWorker,
 )
 
+logger = logging.getLogger(__name__)
+
 _ACTIVE_DETACHED_WORKERS: set[QThread] = set()
 
 
@@ -99,6 +103,40 @@ def _is_worker_running(worker: Optional[Any]) -> bool:
         return False
     except (RuntimeError, AttributeError):
         return False
+
+
+class _QtLogSignaler(QObject):
+    line_emitted = pyqtSignal(str)
+
+
+class _LiveDebugLogHandler(logging.Handler):
+    """Thread-safe logging handler bridging Python DEBUG records onto the Qt main thread."""
+
+    def __init__(self, signaler: _QtLogSignaler) -> None:
+        super().__init__(level=logging.DEBUG)
+        self._signaler = signaler
+        self._closed = False
+        self.setFormatter(
+            logging.Formatter(
+                "%(asctime)s.%(msecs)03d [%(levelname)s] [%(threadName)s] [%(name)s]: %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+        )
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self._closed:
+            return
+        try:
+            msg = self.format(record)
+            self._signaler.line_emitted.emit(msg)
+        except RuntimeError:
+            self._closed = True
+        except Exception:
+            self.handleError(record)
+
+    def close(self) -> None:
+        self._closed = True
+        super().close()
 
 
 __all__ = [
@@ -416,6 +454,10 @@ class MainWindow(QMainWindow):
         diag_act = help_menu.addAction("System &Diagnostics...")
         diag_act.triggered.connect(self.show_diagnostics)
 
+        debug_win_act = help_menu.addAction("&Live Debug Console...")
+        debug_win_act.setShortcut("Ctrl+Shift+D")
+        debug_win_act.triggered.connect(self.open_debug_window)
+
         help_menu.addSeparator()
         about_act = help_menu.addAction("&About WhipIt")
         about_act.triggered.connect(self.show_about)
@@ -492,6 +534,18 @@ class MainWindow(QMainWindow):
 
         scroll_area.setWidget(content_widget)
         self.setCentralWidget(scroll_area)
+
+        self._debug_window: Optional[DebugLogWindow] = None
+        self._debug_log_signaler = _QtLogSignaler(self)
+        self._debug_log_signaler.line_emitted.connect(self._append_debug_log)
+        self._debug_log_handler = _LiveDebugLogHandler(self._debug_log_signaler)
+        logging.getLogger().addHandler(self._debug_log_handler)
+
+        def _cleanup_handler(_obj: Any = None, h: _LiveDebugLogHandler = self._debug_log_handler) -> None:
+            logging.getLogger().removeHandler(h)
+            h.close()
+
+        self.destroyed.connect(_cleanup_handler)
 
     def _format_tab_title(self, dev: str, status: str = "Ready") -> str:
         icon_marker = "⚪"
@@ -618,6 +672,24 @@ class MainWindow(QMainWindow):
                     if p.session.auto_mb_release_overridden:
                         p.session.mb_release_overridden = False
                         p.session.auto_mb_release_overridden = False
+
+            logger.debug(
+                "Multi-disc sync: album='%s — %s' panels=%s mbids=%s manual_override=%s",
+                canon_artist,
+                canon_title,
+                [
+                    (
+                        p.device_path,
+                        p.session.disc_number,
+                        p.session.total_discs,
+                        p.session.mbid,
+                        p.session.mb_release_overridden,
+                    )
+                    for p in panels
+                ],
+                sorted(m for m in mbids if m),
+                manual_override,
+            )
 
     def _sync_multi_disc_cover_art(self) -> None:
         ready_panels = [p for p in self.drive_panels.values() if p.session.artist != "Unknown Artist"]
@@ -759,6 +831,14 @@ class MainWindow(QMainWindow):
         last_insp = copy.deepcopy(old_panel._last_inspection)
         rip_start = old_panel._rip_start_time
 
+        logger.debug(
+            "Drive switch handoff: %s -> %s (artist=%r, title=%r, mbid=%s)",
+            old_dev,
+            new_dev,
+            session_copy.artist,
+            session_copy.title,
+            session_copy.mbid,
+        )
         old_panel.release_rip_on_switch()
         new_panel.adopt_rip_on_switch(worker, adapter, session_copy, last_insp, rip_start)
         self.tab_widget.setCurrentWidget(new_panel)
@@ -945,11 +1025,40 @@ class MainWindow(QMainWindow):
         speed_str = f"{prefs.default_speed}x" if prefs.default_speed else "Full Speed"
         offset_str = f"{prefs.offset_override:+d}" if prefs.offset_override is not None else "Auto"
         opus_rate = getattr(prefs, "opus_bitrate", 192)
+        show_debug = bool(getattr(prefs, "debug_mode", False))
+        if show_debug:
+            self.open_debug_window()
+        elif self._debug_window is not None and self._debug_window.isVisible():
+            self._debug_window.hide()
+
         self._append_console(
             f"[CONFIG] Preferences updated (FLAC: {prefs.flac_root}, "
             f"Opus: {'Enabled (' + str(prefs.opus_root) + f' @ {opus_rate}k)' if prefs.generate_opus else 'Disabled'}, "
-            f"Speed: {speed_str}, Offset: {offset_str}, Auto-eject: {prefs.auto_eject})"
+            f"Speed: {speed_str}, Offset: {offset_str}, Auto-eject: {prefs.auto_eject}, "
+            f"Debug: {show_debug})"
         )
+
+    def _ensure_debug_log_handler(self, force_debug_level: bool = False) -> None:
+        root_logger = logging.getLogger()
+        if force_debug_level or bool(getattr(self.prefs, "debug_mode", False)):
+            root_logger.setLevel(logging.DEBUG)
+        if getattr(self, "_debug_log_handler", None) is None or self._debug_log_handler._closed:
+            self._debug_log_handler = _LiveDebugLogHandler(self._debug_log_signaler)
+        if self._debug_log_handler not in root_logger.handlers:
+            root_logger.addHandler(self._debug_log_handler)
+
+    def open_debug_window(self) -> None:
+        self._ensure_debug_log_handler(force_debug_level=True)
+        if self._debug_window is None:
+            self._debug_window = DebugLogWindow(parent=self)
+            self._debug_window.load_initial_tail()
+        self._debug_window.show()
+        self._debug_window.raise_()
+        self._debug_window.activateWindow()
+
+    def _append_debug_log(self, line: str) -> None:
+        if getattr(self, "_debug_window", None) is not None:
+            self._debug_window.append_log_line(line)
 
     # Delegating methods
     def _reset_pipeline_badges(self) -> None:
@@ -1045,9 +1154,25 @@ class MainWindow(QMainWindow):
     def open_preferences(self) -> None:
         updated = prompt_preferences_dialog(self, prefs=self.prefs)
         if updated:
+            from whipit.ui.gui.app import _configure_logging
+
+            _configure_logging(prefs=updated, reset_file=False)
+            self._ensure_debug_log_handler()
             self._apply_preferences(updated)
 
     def closeEvent(self, event) -> None:
+        if getattr(self, "_debug_log_handler", None) is not None:
+            try:
+                logging.getLogger().removeHandler(self._debug_log_handler)
+                self._debug_log_handler.close()
+            except Exception:
+                pass
+        if getattr(self, "_debug_window", None) is not None:
+            try:
+                self._debug_window.close()
+            except Exception:
+                pass
+            self._debug_window = None
         try:
             active_panels = [
                 p for p in self.drive_panels.values()

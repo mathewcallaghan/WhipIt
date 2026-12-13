@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import re
@@ -17,6 +18,8 @@ from whipit.audio.metadata import clean_album_title
 from whipit.config import drive_has_disc
 from whipit.inhibit import unmount_cdda_device
 from whipit.models import ReleaseOption, TrackInfo
+
+logger = logging.getLogger(__name__)
 
 _MB_REL_RE = re.compile(
     r"(?:https?://musicbrainz\.org/release/|(?:\bRelease|\bURL)\s*:\s*(?:https?://musicbrainz\.org/release/)?)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
@@ -118,6 +121,7 @@ def inspect_disc(
     proc = None
 
     try:
+        logger.debug("[%s] inspect_disc spawning cmd=%s timeout=%.1fs", device_path, cmd, timeout)
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -210,6 +214,7 @@ def inspect_disc(
             )
 
             if is_trailing_table_scan:
+                logger.debug("[%s] inspect_disc terminating early at trailing table scan", device_path)
                 collected_lines.append(item)
                 _terminate_process_group(proc)
                 break
@@ -548,6 +553,19 @@ def inspect_disc(
         else:
             err_msg = "Failed to inspect disc metadata."
 
+    logger.debug(
+        "[%s] inspect_disc result: success=%s disc_id=%s releases=%d tracks=%s artist=%r title=%r mbid=%s disc=%s/%s",
+        device_path,
+        success,
+        disc_id,
+        len(matching_releases),
+        tracks_count,
+        primary_artist,
+        primary_title,
+        primary_mbid,
+        disc_no,
+        tot_discs,
+    )
     return DiscInspectionResult(
         success=success,
         artist=primary_artist,

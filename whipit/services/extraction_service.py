@@ -393,6 +393,11 @@ class ExtractionService:
             raw_artist = current_metadata.artist if has_user_artist else artist
             raw_album = current_metadata.album if has_user_album else album
             if raw_artist == raw_album and artist != "Unknown Artist" and artist != album:
+                logger.debug(
+                    "Healed artist==album collision (%r) using harvested FLAC tag artist=%r",
+                    raw_artist,
+                    artist,
+                )
                 raw_artist = artist
             final_artist = _clean_tag_text(raw_artist, "Unknown Artist")
             album_for_tag = raw_album if has_user_album else clean_album_title(raw_album)
@@ -409,6 +414,18 @@ class ExtractionService:
             final_tot_discs = current_metadata.total_discs if current_metadata.total_discs is not None else tot_discs
             stem = format_album_stem(final_artist, final_album)
 
+            logger.debug(
+                "Resolved extraction metadata: raw=(artist=%r, album=%r) -> "
+                "final=(artist=%r, album=%r, disc=%s/%s, mbid=%s, detached=%s)",
+                tag_artist_read,
+                tag_album_read,
+                final_artist,
+                final_album,
+                final_disc_no,
+                final_tot_discs,
+                mbid,
+                is_detached,
+            )
             metadata = AlbumMetadata(
                 artist=final_artist,
                 album=final_album,

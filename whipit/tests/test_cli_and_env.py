@@ -74,6 +74,45 @@ def test_env_log_level_configures_logging(monkeypatch):
     assert logging.getLogger().getEffectiveLevel() == logging.WARNING
 
 
+def test_debug_mode_rotating_file_logger_ephemeral_and_bounded(temp_env, monkeypatch):
+    import stat
+    from logging.handlers import RotatingFileHandler
+
+    from whipit.config import UserPreferences, get_log_dir
+    from whipit.ui.gui.app import DEBUG_LOG_BACKUP_COUNT, DEBUG_LOG_MAX_BYTES, _configure_logging
+
+    log_dir = get_log_dir()
+    stale_log = log_dir / "debug.log"
+    stale_backup = log_dir / "debug.log.1"
+    stale_log.write_text("STALE_PREVIOUS_SESSION\n", encoding="utf-8")
+    stale_backup.write_text("STALE_BACKUP\n", encoding="utf-8")
+
+    try:
+        _configure_logging(prefs=UserPreferences(debug_mode=True), reset_file=True)
+        assert not stale_backup.exists()
+        assert stale_log.exists()
+        assert stat.S_IMODE(stale_log.stat().st_mode) == 0o600
+        assert "STALE_PREVIOUS_SESSION" not in stale_log.read_text(encoding="utf-8")
+
+        rotating_handlers = [h for h in logging.getLogger().handlers if isinstance(h, RotatingFileHandler)]
+        assert len(rotating_handlers) == 1
+        assert rotating_handlers[0].maxBytes == DEBUG_LOG_MAX_BYTES == 5_000_000
+        assert rotating_handlers[0].backupCount == DEBUG_LOG_BACKUP_COUNT == 1
+
+        logging.getLogger("whipit.test").debug("trace-entry-1")
+        rotating_handlers[0].flush()
+        assert "trace-entry-1" in stale_log.read_text(encoding="utf-8")
+
+        # Runtime re-configuration with reset_file=False preserves existing session log and avoids duplicates
+        _configure_logging(prefs=UserPreferences(debug_mode=True), reset_file=False)
+        rotating_handlers2 = [h for h in logging.getLogger().handlers if isinstance(h, RotatingFileHandler)]
+        assert len(rotating_handlers2) == 1
+        assert "trace-entry-1" in stale_log.read_text(encoding="utf-8")
+    finally:
+        monkeypatch.setenv("WHIPIT_LOG_LEVEL", "INFO")
+        _configure_logging(prefs=UserPreferences(debug_mode=False))
+
+
 def test_cli_calibrate_drive_success_and_failure(monkeypatch, capsys):
     monkeypatch.setattr("whipit.config.resolve_optical_drive", lambda dev, ui: "/dev/sr0")
 

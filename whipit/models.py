@@ -9,7 +9,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from whipit.config import get_cache_dir, get_log_dir
 
@@ -239,6 +239,13 @@ class AlbumMetadata(BaseModel):
     custom_track_titles: Dict[int, str] = Field(default_factory=dict)
     custom_track_artists: Dict[int, str] = Field(default_factory=dict)
     clear_musicbrainz_release_id: bool = False
+    pre_emphasis_tracks: List[int] = Field(default_factory=list)
+    pre_emphasis_ignored: bool = False
+
+    @field_validator("pre_emphasis_tracks", mode="after")
+    @classmethod
+    def _validate_pre_emphasis_tracks(cls, v: List[int]) -> List[int]:
+        return sorted({int(t) for t in v if 1 <= int(t) <= 99})
 
 
 @dataclass(frozen=True)

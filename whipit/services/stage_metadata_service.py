@@ -151,6 +151,8 @@ class StageMetadataService:
         ]
         has_heterogeneous_track_artists = len(set(existing_artists)) > 1
         effective_override_track_artist = override_track_artist and not has_heterogeneous_track_artists
+        pre_tracks = {int(t) for t in (getattr(meta, "pre_emphasis_tracks", None) or ())}
+        pre_ignored = bool(getattr(meta, "pre_emphasis_ignored", False))
 
         renamed_mapping: List[Tuple[int, str, Path]] = []
         old_to_new_names: Dict[str, str] = {}
@@ -194,10 +196,14 @@ class StageMetadataService:
                 if meta.total_discs is not None:
                     tags["DISCTOTAL"] = str(meta.total_discs)
                     tags["TOTALDISCS"] = str(meta.total_discs)
+                if not pre_ignored and t_num in pre_tracks:
+                    tags["PRE_EMPHASIS"] = "1"
 
                 tags_to_remove: List[str] = []
                 if "ALBUMARTIST" in tags and fn_read(f, "ALBUM ARTIST"):
                     tags_to_remove.append("ALBUM ARTIST")
+                if pre_ignored and fn_read(f, "PRE_EMPHASIS") is not None:
+                    tags_to_remove.append("PRE_EMPHASIS")
                 if force_strip_grouping_tags or getattr(meta, "clear_musicbrainz_release_id", False):
                     tags_to_remove.extend(RELEASE_GROUPING_TAGS_TO_CLEAR)
                     if getattr(meta, "clear_musicbrainz_release_id", False):
@@ -346,7 +352,7 @@ class StageMetadataService:
                 for t_num, t_art in meta.custom_track_artists.items():
                     if t_art:
                         esc_art = fn_esc(t_art)
-                        track_block_re = rf"(TRACK\s+0*{t_num}\s+AUDIO(?:\s*\n\s*(?!TRACK\b)[^\n]+)*)"
+                        track_block_re = rf"(TRACK\s+0*{t_num}\s+AUDIO(?:\s*\n\s*(?!(?:TRACK|FILE)\b)[^\n]+)*)"
                         def _repl_track_block(m: re.Match[str], performer: str = esc_art) -> str:
                             block = m.group(1)
                             if re.search(r'^\s*PERFORMER\s+"(?:\\.|[^"\\])*"', block, flags=re.MULTILINE):
@@ -360,6 +366,50 @@ class StageMetadataService:
                             lines.insert(1, f'    PERFORMER "{performer}"')
                             return "\n".join(lines)
                         content = re.sub(track_block_re, _repl_track_block, content, flags=re.IGNORECASE)
+
+            pre_tracks = {
+                int(t) for t in (getattr(meta, "pre_emphasis_tracks", None) or ()) if 1 <= int(t) <= 99
+            }
+            pre_ignored = bool(getattr(meta, "pre_emphasis_ignored", False))
+            if pre_ignored:
+                all_track_re = r"(TRACK\s+\d+\s+AUDIO(?:\s*\n\s*(?!(?:TRACK|FILE)\b)[^\n]+)*)"
+
+                def _strip_pre_flag(m: re.Match[str]) -> str:
+                    block = m.group(1)
+                    out_lines: List[str] = []
+                    for ln in block.splitlines():
+                        m_flg = re.match(r"^(\s*)FLAGS\s+(.+)$", ln, flags=re.IGNORECASE)
+                        if m_flg:
+                            indent, raw_flags = m_flg.group(1), m_flg.group(2)
+                            kept = [tok for tok in raw_flags.split() if tok.upper() != "PRE"]
+                            if kept:
+                                out_lines.append(f"{indent}FLAGS {' '.join(kept)}")
+                            continue
+                        out_lines.append(ln)
+                    return "\n".join(out_lines)
+
+                content = re.sub(all_track_re, _strip_pre_flag, content, flags=re.IGNORECASE)
+            elif pre_tracks:
+                for t_num in sorted(pre_tracks):
+                    pe_block_re = rf"(TRACK\s+0*{t_num}\s+AUDIO(?:\s*\n\s*(?!(?:TRACK|FILE)\b)[^\n]+)*)"
+
+                    def _ensure_pre_flag(m: re.Match[str]) -> str:
+                        block = m.group(1)
+                        if re.search(r"^\s*FLAGS\b.*\bPRE\b", block, flags=re.MULTILINE | re.IGNORECASE):
+                            return block
+                        if re.search(r"^\s*FLAGS\b", block, flags=re.MULTILINE | re.IGNORECASE):
+                            return re.sub(
+                                r"^(\s*FLAGS\b[^\n]*)",
+                                lambda fm: f"{fm.group(1).rstrip()} PRE",
+                                block,
+                                count=1,
+                                flags=re.MULTILINE | re.IGNORECASE,
+                            )
+                        lines = block.splitlines()
+                        lines.insert(1, "    FLAGS PRE")
+                        return "\n".join(lines)
+
+                    content = re.sub(pe_block_re, _ensure_pre_flag, content, flags=re.IGNORECASE)
             cue_path.write_text(content, encoding="utf-8")
         except Exception as exc:
             logger.warning("Could not update CUE sheet with custom metadata: %s", exc)
@@ -497,6 +547,8 @@ class StageMetadataService:
             or metadata.disc_number is not None
             or metadata.total_discs is not None
             or getattr(metadata, "clear_musicbrainz_release_id", False)
+            or bool(getattr(metadata, "pre_emphasis_tracks", None))
+            or bool(getattr(metadata, "pre_emphasis_ignored", False))
         )
 
         logger.debug(

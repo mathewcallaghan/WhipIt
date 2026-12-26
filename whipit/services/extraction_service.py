@@ -23,6 +23,11 @@ from whipit.models import AlbumMetadata, RipExecutionResult
 from whipit.naming import format_album_stem, sanitise_string, truncate_to_bytes
 from whipit.ripping.engine import RippingEngine
 from whipit.ripping.identify import _MB_REL_RE
+from whipit.ripping.pre_emphasis import (
+    format_pre_emphasis_tracks,
+    parse_cue_pre_emphasis,
+    parse_whipper_log_pre_emphasis,
+)
 from whipit.ui.base import LogLevel, UserInteractionPort
 
 logger = logging.getLogger(__name__)
@@ -118,6 +123,26 @@ class ExtractionService:
         rel_artist = chosen_rel.artist if chosen_rel and chosen_rel.artist != "Unknown Artist" else insp.artist
         rel_title = chosen_rel.title if chosen_rel and chosen_rel.title != "Unknown Album" else insp.title
 
+        pe_ignored = bool(current_metadata.pre_emphasis_ignored)
+        if pe_ignored:
+            pe_tracks: List[int] = []
+        else:
+            insp_pe = list(getattr(insp, "pre_emphasis_tracks", ()) or ())
+            pe_tracks = sorted(
+                {int(t) for t in (*current_metadata.pre_emphasis_tracks, *insp_pe) if 1 <= int(t) <= 99}
+            )
+
+        if not pe_ignored and not current_metadata.pre_emphasis_tracks and pe_tracks:
+            src = getattr(insp, "pre_emphasis_source", None) or "Disc TOC / Subcode"
+            ui.on_log(
+                LogLevel.INFO,
+                f"Pre-emphasis detected on {format_pre_emphasis_tracks(pe_tracks)} ({src}); "
+                "FLAC files will be tagged with PRE_EMPHASIS=1.",
+            )
+            if not ui.prompt_pre_emphasis(pe_tracks, source=src):
+                pe_ignored = True
+                pe_tracks = []
+
         metadata = current_metadata
         if chosen_id and rel_artist != "Unknown Artist":
             clean_title = clean_album_title(rel_title)
@@ -142,6 +167,12 @@ class ExtractionService:
                 custom_track_titles=current_metadata.custom_track_titles,
                 custom_track_artists=current_metadata.custom_track_artists,
                 clear_musicbrainz_release_id=current_metadata.clear_musicbrainz_release_id,
+                pre_emphasis_tracks=pe_tracks,
+                pre_emphasis_ignored=pe_ignored,
+            )
+        elif pe_tracks != current_metadata.pre_emphasis_tracks or pe_ignored != current_metadata.pre_emphasis_ignored:
+            metadata = current_metadata.model_copy(
+                update={"pre_emphasis_tracks": pe_tracks, "pre_emphasis_ignored": pe_ignored}
             )
 
         return True, chosen_id, metadata
@@ -306,6 +337,30 @@ class ExtractionService:
 
         health, ar_summary, _, _ = fn_parse_rep(log_path)
 
+        cue_pre = parse_cue_pre_emphasis(cue_path) if cue_path else []
+        log_pre = parse_whipper_log_pre_emphasis(log_path) if log_path else []
+        if current_metadata.pre_emphasis_ignored:
+            final_pre_tracks: List[int] = []
+            final_pre_ignored = True
+        else:
+            final_pre_tracks = sorted(set(current_metadata.pre_emphasis_tracks) | set(cue_pre) | set(log_pre))
+            final_pre_ignored = False
+            if not current_metadata.pre_emphasis_tracks and final_pre_tracks:
+                if cue_pre and log_pre:
+                    src = "CUE & Rip Log"
+                elif cue_pre:
+                    src = "CUE"
+                else:
+                    src = "Rip Log"
+                ui.on_log(
+                    LogLevel.INFO,
+                    f"Pre-emphasis detected on {format_pre_emphasis_tracks(final_pre_tracks)} ({src}); "
+                    "FLAC files will be tagged with PRE_EMPHASIS=1.",
+                )
+                if not ui.prompt_pre_emphasis(final_pre_tracks, source=src):
+                    final_pre_ignored = True
+                    final_pre_tracks = []
+
         rip_elapsed = getattr(rip_result, "elapsed_seconds", None)
         total_audio_sec = sum(fn_flac_dur(f) or 0.0 for f in flac_files)
 
@@ -339,7 +394,9 @@ class ExtractionService:
         elif has_health_errors:
             ui.on_log(LogLevel.WARN, f"Extraction health note: {health}")
 
-        metadata = current_metadata
+        metadata = current_metadata.model_copy(
+            update={"pre_emphasis_tracks": final_pre_tracks, "pre_emphasis_ignored": final_pre_ignored}
+        )
         art_lookup_mbid: Optional[str] = release_id.strip().lower() if (release_id and _MBID_RE.fullmatch(release_id.strip())) else None
         if sample_flac:
             tag_artist_read = consensus_artist
@@ -443,6 +500,8 @@ class ExtractionService:
                 custom_track_titles=current_metadata.custom_track_titles,
                 custom_track_artists=current_metadata.custom_track_artists,
                 clear_musicbrainz_release_id=is_detached,
+                pre_emphasis_tracks=final_pre_tracks,
+                pre_emphasis_ignored=final_pre_ignored,
             )
 
         return RipExecutionResult(

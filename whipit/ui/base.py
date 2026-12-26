@@ -100,6 +100,10 @@ class UserInteractionPort(ABC):
     def on_active_device_changed(self, old_device: str, new_device: str) -> None:
         """Notifies the frontend when extraction switches to another optical drive."""
 
+    def prompt_pre_emphasis(self, tracks: List[int], source: Optional[str] = None) -> bool:
+        """Acknowledges detected pre-emphasis flags (True = write tags, False = ignore)."""
+        return True
+
     @abstractmethod
     def on_transcode_progress(self, completed: int, total: int, track_name: str, success: bool) -> None:
         """Reports per-track Opus encoding completion."""
@@ -402,6 +406,27 @@ class CliInteractionAdapter(UserInteractionPort):
 
     def prompt_unknown_disc(self) -> bool:
         return False
+
+    def prompt_pre_emphasis(self, tracks: List[int], source: Optional[str] = None) -> bool:
+        from whipit.ripping.pre_emphasis import format_pre_emphasis_tracks
+
+        label = format_pre_emphasis_tracks(tracks)
+        src_note = f" ({source})" if source else ""
+        sys.stdout.write(
+            f"Pre-emphasis detected on {label}{src_note}; FLAC files will be tagged with PRE_EMPHASIS=1.\n"
+        )
+        sys.stdout.flush()
+        if not self.is_interactive():
+            return True
+        sys.stdout.write("Write PRE_EMPHASIS=1 tags? [Y/n]: ")
+        sys.stdout.flush()
+        try:
+            ans = input().strip().lower()
+            if ans in ("n", "no"):
+                return False
+        except (EOFError, KeyboardInterrupt):
+            pass
+        return True
 
     def prompt_extraction_error(
         self,

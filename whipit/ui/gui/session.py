@@ -47,6 +47,12 @@ class ActiveSession:
     art_is_user_selected: bool = False
     downloaded_art_path: Optional[Path] = None
 
+    # Pre-emphasis flags
+    has_pre_emphasis: bool = False
+    pre_emphasis_tracks: List[int] = field(default_factory=list)
+    pre_emphasis_source: Optional[str] = None
+    pre_emphasis_ignored: bool = False
+
     @property
     def is_multi_disc(self) -> bool:
         return (self.disc_number is not None and self.disc_number > 1) or (
@@ -63,6 +69,11 @@ class ActiveSession:
     def set_from_inspection(self, result: DiscInspectionResult) -> None:
         self.mb_release_overridden = False
         self.auto_mb_release_overridden = False
+        pe_tracks = list(getattr(result, "pre_emphasis_tracks", ()) or ())
+        self.has_pre_emphasis = bool(getattr(result, "has_pre_emphasis", False) or pe_tracks)
+        self.pre_emphasis_tracks = sorted({int(t) for t in pe_tracks if 1 <= int(t) <= 99})
+        self.pre_emphasis_source = getattr(result, "pre_emphasis_source", None) if self.has_pre_emphasis else None
+        self.pre_emphasis_ignored = False
         if result.success and (result.artist != "Unknown Artist" or result.mb_url):
             self.artist = result.artist
             self.title = result.title
@@ -152,6 +163,10 @@ class ActiveSession:
         self.mb_lookup_url = None
         self.mb_release_overridden = False
         self.auto_mb_release_overridden = False
+        self.has_pre_emphasis = False
+        self.pre_emphasis_tracks.clear()
+        self.pre_emphasis_source = None
+        self.pre_emphasis_ignored = False
         if not keep_user_art:
             self.art_path = None
             self.art_is_user_selected = False
@@ -185,4 +200,6 @@ class ActiveSession:
             custom_track_titles=custom_titles,
             custom_track_artists=custom_artists,
             clear_musicbrainz_release_id=bool(self.mb_release_overridden or self.auto_mb_release_overridden),
+            pre_emphasis_tracks=[] if self.pre_emphasis_ignored else list(self.pre_emphasis_tracks),
+            pre_emphasis_ignored=bool(self.pre_emphasis_ignored),
         )

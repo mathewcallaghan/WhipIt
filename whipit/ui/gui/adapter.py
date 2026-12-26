@@ -177,6 +177,8 @@ class GuiInteractionAdapter(UserInteractionPort):
             return ExtractionErrorChoice(ExtractionErrorAction.ABORT)
         if prompt_type == "prompt_conflict_resolution":
             return ConflictChoice.ABORT
+        if prompt_type == "prompt_pre_emphasis":
+            return True
         if prompt_type in (
             "confirm_install_dependencies",
             "wait_for_user_reload",
@@ -262,6 +264,9 @@ class GuiInteractionAdapter(UserInteractionPort):
 
     def prompt_unknown_disc(self) -> bool:
         return bool(self._request_from_main_thread("prompt_unknown_disc", None))
+
+    def prompt_pre_emphasis(self, tracks: List[int], source: Optional[str] = None) -> bool:
+        return bool(self._request_from_main_thread("prompt_pre_emphasis", (tracks, source)))
 
     def prompt_extraction_error(
         self,

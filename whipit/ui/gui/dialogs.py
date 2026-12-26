@@ -44,6 +44,7 @@ from whipit import __version__
 from whipit.config import UserPreferences, get_log_dir, load_preferences, save_preferences
 from whipit.launcher import get_about_logo_path
 from whipit.models import JobManifest, TrackInfo
+from whipit.ripping.pre_emphasis import format_pre_emphasis_tracks
 from whipit.ui.base import (
     CalibrationAction,
     CalibrationChoice,
@@ -828,6 +829,87 @@ def prompt_conflict_resolution_dialog(
         if rb_suffix.isChecked():
             return ConflictChoice.TIMESTAMP_SUFFIX
     return ConflictChoice.ABORT
+
+
+def prompt_pre_emphasis_dialog(
+    parent: Optional[QWidget],
+    tracks: List[int],
+    source: Optional[str] = None,
+) -> bool:
+    """Informs the user about detected CD pre-emphasis flags (True = tag files, False = ignore)."""
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Pre-Emphasis Flag Detected")
+    dlg.setMinimumWidth(520)
+
+    layout = QVBoxLayout(dlg)
+    layout.setSpacing(12)
+
+    header_card = QFrame()
+    header_card.setObjectName("readErrorHeaderAlert")
+    card_layout = QVBoxLayout(header_card)
+    card_layout.setContentsMargins(12, 10, 12, 10)
+    card_layout.setSpacing(6)
+
+    title_lbl = QLabel(
+        "<span style='color: #00E5FF; font-weight: bold; font-size: 14px;'>"
+        "⚡ Pre-Emphasis Audio Flag Detected</span>"
+    )
+    title_lbl.setTextFormat(Qt.TextFormat.RichText)
+
+    body_lbl = QLabel(
+        "This compact disc was mastered with <b>pre-emphasis</b> "
+        "(a high-frequency treble boost common on early 1980s releases).<br><br>"
+        "WhipIt will preserve the original bit-perfect audio and write a "
+        "<code>PRE_EMPHASIS=1</code> metadata tag to the affected FLAC track(s). "
+        "Compatible players or plugins (such as foobar2000 with a de-emphasis component) "
+        "can use this tag to adjust playback tone. Standard players without de-emphasis "
+        "support may sound overly bright."
+    )
+    body_lbl.setTextFormat(Qt.TextFormat.RichText)
+    body_lbl.setWordWrap(True)
+
+    tracks_desc = format_pre_emphasis_tracks(tracks)
+    detail_txt = f"Detected on: {tracks_desc}"
+    if source:
+        detail_txt += f" · Source: {source}"
+    detail_lbl = QLabel(detail_txt)
+    detail_lbl.setObjectName("diagnosticDetailText")
+    detail_lbl.setTextFormat(Qt.TextFormat.PlainText)
+    detail_lbl.setWordWrap(True)
+
+    card_layout.addWidget(title_lbl)
+    card_layout.addWidget(body_lbl)
+    card_layout.addWidget(detail_lbl)
+    layout.addWidget(header_card)
+
+    btn_row = QHBoxLayout()
+    btn_row.addStretch(1)
+    ignore_btn = QPushButton("Ignore Flag")
+    cont_btn = QPushButton("Continue & Tag Files")
+    cont_btn.setObjectName("primaryButton")
+    cont_btn.setDefault(True)
+    cont_btn.setAutoDefault(True)
+    btn_row.addWidget(ignore_btn)
+    btn_row.addWidget(cont_btn)
+    layout.addLayout(btn_row)
+
+    keep = True
+
+    def _on_continue() -> None:
+        nonlocal keep
+        keep = True
+        dlg.accept()
+
+    def _on_ignore() -> None:
+        nonlocal keep
+        keep = False
+        dlg.accept()
+
+    cont_btn.clicked.connect(_on_continue)
+    ignore_btn.clicked.connect(_on_ignore)
+
+    dlg.exec()
+    return keep
 
 
 def prompt_recover_job_dialog(

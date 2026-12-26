@@ -418,6 +418,8 @@ class RecoveryCoordinator:
                             or manifest.metadata.disc_number is not None
                             or manifest.metadata.total_discs is not None
                             or manifest.metadata.clear_musicbrainz_release_id
+                            or bool(manifest.metadata.pre_emphasis_tracks)
+                            or bool(manifest.metadata.pre_emphasis_ignored)
                         )
                         if has_meta:
                             existing_albumartist = next(

@@ -61,6 +61,7 @@ from whipit.metadata.protection import is_copy_protected_disc
 from whipit.models import JobManifest, ReleaseOption, TrackInfo, WorkflowState
 from whipit.net import is_strict_https_url
 from whipit.ripping.identify import DiscInspectionResult
+from whipit.ripping.pre_emphasis import format_pre_emphasis_tracks
 from whipit.ripping.whipper import (
     AccurateRipSummaryEvent,
     AlbumHeaderEvent,
@@ -88,6 +89,7 @@ from whipit.ui.gui.dialogs import (
     prompt_extraction_error_dialog,
     prompt_extraction_speed_dialog,
     prompt_insert_disc_dialog,
+    prompt_pre_emphasis_dialog,
     prompt_select_loaded_drive_dialog,
     prompt_wait_for_reload_dialog,
     prompt_yes_no_dialog,
@@ -295,6 +297,7 @@ class DrivePanel(QWidget):
         self._disc_identified: bool = False
         self._safe_speed_override: Optional[int] = None
         self._copy_protected_from_meta: bool = False
+        self._pre_emphasis_acknowledged: bool = False
         self._rip_start_time: float = 0.0
         self._speed_sample_time: float = 0.0
         self._speed_sample_percent: float = 0.0
@@ -748,6 +751,15 @@ class DrivePanel(QWidget):
         )
         self.protected_badge.setVisible(False)
         hw_pills_row.addWidget(self.protected_badge)
+
+        self.pre_emphasis_badge = QLabel("⚡ Pre-Emphasis")
+        self.pre_emphasis_badge.setObjectName("preEmphasisBadge")
+        self.pre_emphasis_badge.setFont(pill_font)
+        self.pre_emphasis_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pre_emphasis_badge.setFixedHeight(22)
+        self.pre_emphasis_badge.setStyleSheet(LED_PILL_AMBER)
+        self.pre_emphasis_badge.setVisible(False)
+        hw_pills_row.addWidget(self.pre_emphasis_badge)
 
         hw_pills_row.addStretch(1)
 
@@ -1212,6 +1224,8 @@ class DrivePanel(QWidget):
             self.uncataloged_badge.setVisible(True)
         else:
             self.uncataloged_badge.setVisible(False)
+        self._pre_emphasis_acknowledged = bool(self.session.has_pre_emphasis)
+        self._update_pre_emphasis_badge()
 
         self._reset_telemetry_hud()
         self.rip_progress_bar.setRange(0, 0)
@@ -1777,7 +1791,9 @@ class DrivePanel(QWidget):
         self.unknown_chk.setChecked(False)
         self._safe_speed_override = None
         self._copy_protected_from_meta = False
+        self._pre_emphasis_acknowledged = False
         self.protected_badge.setVisible(False)
+        self._update_pre_emphasis_badge()
         self._reset_telemetry_hud()
         self._scraped_artist = None
         self._scraped_title = None
@@ -1847,6 +1863,18 @@ class DrivePanel(QWidget):
         )
         self.identify_worker.finished.connect(self._clear_identify_worker)
         self.identify_worker.start()
+
+    def _update_pre_emphasis_badge(self) -> None:
+        show = bool(self.session.has_pre_emphasis and not self.session.pre_emphasis_ignored)
+        if show:
+            tracks_desc = format_pre_emphasis_tracks(self.session.pre_emphasis_tracks)
+            self.pre_emphasis_badge.setToolTip(
+                f"Pre-emphasis treble boost detected on {tracks_desc}. "
+                "PRE_EMPHASIS=1 metadata tags will be written to affected FLAC files."
+            )
+        else:
+            self.pre_emphasis_badge.setToolTip("")
+        self.pre_emphasis_badge.setVisible(show)
 
     def apply_safe_extraction_preset(self) -> None:
         """Configures defensive extraction settings to safely bypass firmware deadlocks."""
@@ -1921,7 +1949,9 @@ class DrivePanel(QWidget):
         )
         self._set_controls_running(False)
         self._last_inspection = result
+        self._pre_emphasis_acknowledged = False
         self.session.set_from_inspection(result)
+        self._update_pre_emphasis_badge()
         dev_short = Path(self.device_path).name if self.device_path else ""
         self.start_btn.setText(f"Start Rip ({dev_short})" if dev_short else "Start Rip")
         self.start_btn.setEnabled(self.is_ready_to_rip)
@@ -2060,6 +2090,22 @@ class DrivePanel(QWidget):
                 title = "MusicBrainz Unavailable" if is_mb_down else "Disc Inspection"
                 show_message_dialog(self, icon, title, err)
 
+        if self.session.has_pre_emphasis:
+            tracks_desc = format_pre_emphasis_tracks(self.session.pre_emphasis_tracks)
+            self.log_emitted.emit(
+                f"[{self.device_path or 'Drive'}] [INFO] Pre-emphasis flag detected on {tracks_desc}."
+            )
+            if not silent and not self._pre_emphasis_acknowledged:
+                keep = prompt_pre_emphasis_dialog(
+                    self,
+                    list(self.session.pre_emphasis_tracks),
+                    source=self.session.pre_emphasis_source,
+                )
+                self._pre_emphasis_acknowledged = True
+                if not keep:
+                    self.session.pre_emphasis_ignored = True
+                    self._update_pre_emphasis_badge()
+
     def start_rip(self) -> None:
         if (self.worker and self.worker.isRunning()) or (self.identify_worker and self.identify_worker.isRunning()):
             return
@@ -2072,6 +2118,21 @@ class DrivePanel(QWidget):
         if self._current_step_key == "COMMITTED":
             self._reset_disc_state(clear_user_art=not self._art_chosen_since_commit)
             self._reset_pipeline_badges()
+
+        if (
+            self.session.has_pre_emphasis
+            and not self.session.pre_emphasis_ignored
+            and not self._pre_emphasis_acknowledged
+        ):
+            keep = prompt_pre_emphasis_dialog(
+                self,
+                list(self.session.pre_emphasis_tracks),
+                source=self.session.pre_emphasis_source,
+            )
+            self._pre_emphasis_acknowledged = True
+            if not keep:
+                self.session.pre_emphasis_ignored = True
+                self._update_pre_emphasis_badge()
 
         dev = self.device_path or "/dev/cdrom"
         speed = self.prefs.default_speed
@@ -2108,6 +2169,8 @@ class DrivePanel(QWidget):
             or self.session.year
             or self.session.genre
             or self.session.mb_release_overridden
+            or self.session.has_pre_emphasis
+            or self.session.pre_emphasis_ignored
             or any(tr.title for tr in self.session.tracks)
         )
         init_meta = self.session.to_album_metadata() if has_custom else None
@@ -2119,7 +2182,9 @@ class DrivePanel(QWidget):
             (
                 f"artist={init_meta.artist!r}, album={init_meta.album!r}, "
                 f"disc={init_meta.disc_number}/{init_meta.total_discs}, "
-                f"clear_mbid={init_meta.clear_musicbrainz_release_id}"
+                f"clear_mbid={init_meta.clear_musicbrainz_release_id}, "
+                f"pre_emph={init_meta.pre_emphasis_tracks}, "
+                f"pre_ignored={init_meta.pre_emphasis_ignored}"
             )
             if init_meta
             else None,
@@ -2556,6 +2621,16 @@ class DrivePanel(QWidget):
                         expected_tracks=manifest.tracks.expected_count or None,
                         disc_number=self.session.disc_number,
                     )
+
+        if manifest.metadata.pre_emphasis_ignored:
+            self.session.pre_emphasis_ignored = True
+            self._update_pre_emphasis_badge()
+        elif manifest.metadata.pre_emphasis_tracks and not self.session.pre_emphasis_ignored:
+            self.session.has_pre_emphasis = True
+            self.session.pre_emphasis_tracks = list(manifest.metadata.pre_emphasis_tracks)
+            if not self.session.pre_emphasis_source:
+                self.session.pre_emphasis_source = "CUE / Rip Log"
+            self._update_pre_emphasis_badge()
 
         self._update_links_display()
 
@@ -3069,6 +3144,19 @@ class DrivePanel(QWidget):
                 "This Audio CD was not found in the online MusicBrainz database.\n\n"
                 "Continue ripping with generic track titles (which you can edit)?",
             )
+        if prompt_type == "prompt_pre_emphasis":
+            tracks, src = payload if isinstance(payload, tuple) and len(payload) == 2 else (payload, None)
+            keep = prompt_pre_emphasis_dialog(self, list(tracks or ()), source=src)
+            self._pre_emphasis_acknowledged = True
+            if not keep:
+                self.session.pre_emphasis_ignored = True
+            elif tracks:
+                self.session.has_pre_emphasis = True
+                self.session.pre_emphasis_tracks = sorted({int(t) for t in tracks if 1 <= int(t) <= 99})
+                if src and not self.session.pre_emphasis_source:
+                    self.session.pre_emphasis_source = src
+            self._update_pre_emphasis_badge()
+            return keep
         if prompt_type == "select_loaded_drive":
             return prompt_select_loaded_drive_dialog(self, payload)
         if prompt_type == "prompt_extraction_speed":

@@ -140,6 +140,7 @@ _DRIVE_OPERATION_TARGETS = (
     "whipit.ripping.engine",
     "whipit.ripping.calibration",
     "whipit.ripping.identify",
+    "whipit.ripping.pre_emphasis",
     "whipit.ripping.raw",
     "whipit.ripping.whipper",
     "whipit.ui.gui.worker",
@@ -171,6 +172,9 @@ def no_real_drive_hardware_actions(monkeypatch):
             monkeypatch.setattr(mod, "close_tray", lambda *a, **k: None)
         if hasattr(mod, "close_drive"):
             monkeypatch.setattr(mod, "close_drive", lambda *a, **k: None)
+        if hasattr(mod, "detect_pre_emphasis"):
+            from whipit.ripping.pre_emphasis import PreEmphasisResult
+            monkeypatch.setattr(mod, "detect_pre_emphasis", lambda *a, **k: PreEmphasisResult())
 
 
 @pytest.fixture(autouse=True)

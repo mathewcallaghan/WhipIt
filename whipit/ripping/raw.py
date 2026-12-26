@@ -377,12 +377,17 @@ class RawSectorExtractor:
                 )
                 flac_files.append(out_flac)
 
+            from whipit.ripping.pre_emphasis import parse_cdrdao_pre_emphasis_toc
+
+            pe_tracks = set(parse_cdrdao_pre_emphasis_toc(toc_path))
             cue_path = stage_dir / "raw_recovery.cue"
             cue_lines = ['PERFORMER "Unknown Artist"', 'TITLE "Unknown Album"']
             for idx, flac_file in enumerate(flac_files):
                 t_num = slices[idx].track_number
                 cue_lines.append(f'FILE "{flac_file.name}" WAVE')
                 cue_lines.append(f"  TRACK {t_num:02d} AUDIO")
+                if t_num in pe_tracks:
+                    cue_lines.append("    FLAGS PRE")
                 cue_lines.append("    INDEX 01 00:00:00")
             cue_path.write_text("\n".join(cue_lines) + "\n", encoding="utf-8")
 

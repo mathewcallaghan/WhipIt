@@ -18,6 +18,7 @@ from whipit.audio.metadata import clean_album_title
 from whipit.config import drive_has_disc
 from whipit.inhibit import unmount_cdda_device
 from whipit.models import ReleaseOption, TrackInfo
+from whipit.ripping.pre_emphasis import detect_pre_emphasis
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,9 @@ class DiscInspectionResult:
     raw_output: str = ""
     error_message: Optional[str] = None
     mb_unavailable: bool = False
+    has_pre_emphasis: bool = False
+    pre_emphasis_tracks: List[int] = field(default_factory=list)
+    pre_emphasis_source: Optional[str] = None
 
 
 def format_duration(dur_str: Optional[str]) -> Optional[str]:
@@ -553,8 +557,30 @@ def inspect_disc(
         else:
             err_msg = "Failed to inspect disc metadata."
 
+    has_pre_emphasis = False
+    pre_emphasis_tracks: List[int] = []
+    pre_emphasis_source: Optional[str] = None
+    if not (cancel_event and cancel_event.is_set()) and not timed_out and "no cd detected" not in out.lower():
+        remaining = timeout - (time.time() - start_time)
+        if remaining >= 2.0:
+            pe_res = detect_pre_emphasis(
+                device_path,
+                timeout=min(30.0, remaining),
+                stall_timeout=min(15.0, remaining),
+                cancel_event=cancel_event,
+            )
+            if pe_res.cancelled or (cancel_event and cancel_event.is_set()):
+                return DiscInspectionResult(
+                    success=False,
+                    raw_output=out,
+                    error_message="Disc inspection cancelled.",
+                )
+            has_pre_emphasis = pe_res.has_pre_emphasis
+            pre_emphasis_tracks = list(pe_res.tracks)
+            pre_emphasis_source = pe_res.source if pe_res.has_pre_emphasis else None
+
     logger.debug(
-        "[%s] inspect_disc result: success=%s disc_id=%s releases=%d tracks=%s artist=%r title=%r mbid=%s disc=%s/%s",
+        "[%s] inspect_disc result: success=%s disc_id=%s releases=%d tracks=%s artist=%r title=%r mbid=%s disc=%s/%s pre_emphasis=%s",
         device_path,
         success,
         disc_id,
@@ -565,6 +591,7 @@ def inspect_disc(
         primary_mbid,
         disc_no,
         tot_discs,
+        pre_emphasis_tracks,
     )
     return DiscInspectionResult(
         success=success,
@@ -587,4 +614,7 @@ def inspect_disc(
         raw_output=out,
         error_message=err_msg,
         mb_unavailable=mb_unavailable,
+        has_pre_emphasis=has_pre_emphasis,
+        pre_emphasis_tracks=pre_emphasis_tracks,
+        pre_emphasis_source=pre_emphasis_source,
     )

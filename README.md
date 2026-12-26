@@ -45,17 +45,17 @@
 
 ## Why WhipIt?
 
-For years, Linux users seeking bit-perfect, AccurateRip-verified CD rips had to choose between running **Exact Audio Copy (EAC)** under Wine or using command-line tools like **Whipper**. 
+For Linux users seeking bit-perfect, AccurateRip-verified CD extraction, choices were previously limited to running **Exact Audio Copy (EAC)** under Wine emulation or managing command-line tools like **Whipper**. **WhipIt** delivers the rigor of secure CLI tools inside a modern, native Linux desktop interface.
 
-| Feature | WhipIt | Whipper (CLI) | Asunder / RipperX | EAC (via Wine) |
+| Feature / Capability | WhipIt 💿 | Whipper (CLI) | Asunder / RipperX | EAC (via Wine) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Secure cd-paranoia extraction** | ✅ | ✅ | ⚠️ Partial | ❌ (Own engine) |
-| **AccurateRip v1 & v2 Verification** | ✅ | ✅ | ❌ | ✅ |
-| **Modern Desktop GUI (PyQt6)** | ✅ | ❌ | ✅ (GTK legacy) | ⚠️ (Emulated) |
-| **MusicBrainz & Discogs Integration** | ✅ | ✅ | ❌ (FreeDB/CDDB) | ⚠️ |
-| **Concurrent Multi-Drive / Batch Ripping** | ✅ | ❌ | ❌ | ❌ |
-| **Dual Archival (FLAC) + Portable (Opus)** | ✅ | ❌ | ❌ | ❌ |
-| **Transactional / Crash-Safe Staging** | ✅ | ❌ | ❌ | ❌ |
+| **AccurateRip v1 & v2 Verification** | **✅** | **✅** | ❌ | **✅** |
+| **Dual Pre-Emphasis Scan (TOC + Subcode)** | **✅** | ⚠️ TOC only | ❌ | ⚠️ TOC only |
+| **Modern Desktop GUI (PyQt6)** | **✅** | ❌ | ⚠️ GTK Legacy | ⚠️ Emulated |
+| **Concurrent Multi-Drive Ripping** | **✅** | ❌ | ❌ | ❌ |
+| **Dual Archival (FLAC) + Portable (Opus)** | **✅** | ❌ | ❌ | ❌ |
+| **Transactional Staging & Crash Recovery** | **✅** | ❌ | ❌ | ❌ |
+| **MusicBrainz & Discogs Metadata** | **✅** | **✅** | ❌ (FreeDB) | ⚠️ |
 
 ## System Requirements & Dependencies
 

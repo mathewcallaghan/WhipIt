@@ -289,6 +289,10 @@ class MainWindow(QMainWindow):
         return self.drive_panel.keep_going_chk
 
     @property
+    def raw_rescue_chk(self) -> QCheckBox:
+        return self.drive_panel.raw_rescue_chk
+
+    @property
     def unknown_chk(self) -> QCheckBox:
         return self.drive_panel.unknown_chk
 
@@ -576,7 +580,10 @@ class MainWindow(QMainWindow):
         return by_album
 
     def _detect_multi_disc_sets(self) -> Optional[str]:
-        ready_panels = [p for p in self.drive_panels.values() if p.session.artist != "Unknown Artist"]
+        ready_panels = [
+            p for p in self.drive_panels.values()
+            if p.session.artist != "Unknown Artist" and p.session.is_disc_loaded
+        ]
         if len(ready_panels) < 2:
             return None
 
@@ -593,7 +600,10 @@ class MainWindow(QMainWindow):
         return None
 
     def _sync_multi_disc_release_overrides(self) -> None:
-        ready_panels = [p for p in self.drive_panels.values() if p.session.artist != "Unknown Artist"]
+        ready_panels = [
+            p for p in self.drive_panels.values()
+            if p.session.artist != "Unknown Artist" and p.session.is_disc_loaded
+        ]
         if len(ready_panels) < 2:
             return
 
@@ -692,7 +702,10 @@ class MainWindow(QMainWindow):
             )
 
     def _sync_multi_disc_cover_art(self) -> None:
-        ready_panels = [p for p in self.drive_panels.values() if p.session.artist != "Unknown Artist"]
+        ready_panels = [
+            p for p in self.drive_panels.values()
+            if p.session.artist != "Unknown Artist" and p.session.is_disc_loaded
+        ]
         if len(ready_panels) < 2:
             return
 

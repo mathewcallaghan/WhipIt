@@ -27,7 +27,7 @@
 ## Features
 
 - **Accurate two-pass extraction**: Drives Whipper and cd-paranoia with drive sample offsets and C2 error recovery. Each track is read and verified in two passes to guarantee sample-accurate audio.
-- **AccurateRip verification**: Validates ripped tracks against the online AccurateRip database and verifies FLAC stream integrity with `flac -t -s`.
+- **AccurateRip verification & CTDB auto-repair**: Validates ripped tracks against AccurateRip, automatically repairs scratched sectors bit-perfectly using CUETools Database (CTDB) $GF(2^{16})$ parity when checksums match, and verifies FLAC stream integrity with `flac -t -s`.
 - **Dual output formats**: Creates a bit-perfect FLAC archive (including CUE sheet, log, and embedded artwork) alongside a 192 kbps VBR Opus mirror for phones and portable players.
 - **Concurrent multi-drive & batch ripping**: Automatically creates independent tabs for every internal SATA and external USB optical drive connected. Includes one-click **Rip All Ready Discs** for simultaneous extractions, **Eject All Drives**, automatic multi-disc set linking, and per-drive session isolation.
 - **MusicBrainz release matching**: Queries MusicBrainz by disc ID. When multiple pressings exist, an edition dropdown lets you choose the exact release (displaying country, year, and catalog numbers).

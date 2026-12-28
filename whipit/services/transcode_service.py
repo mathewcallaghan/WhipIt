@@ -67,25 +67,15 @@ class TranscodeService:
         ui.on_log(LogLevel.INFO, f"Transcoding {len(flac_files)} track(s) to Opus {bitrate}k...")
         wf = _wf()
         fn_enc = getattr(wf, "transcode_flacs_to_opus", aud_opus.transcode_flacs_to_opus)
-        try:
-            enc_ok = fn_enc(
-                flac_files,
-                stage_flac,
-                stage_opus,
-                cover_art,
-                progress_callback=ui.on_transcode_progress,
-                cancel_event=cancel_event,
-                bitrate=bitrate,
-            )
-        except TypeError:
-            enc_ok = fn_enc(
-                flac_files,
-                stage_flac,
-                stage_opus,
-                cover_art,
-                progress_callback=ui.on_transcode_progress,
-                cancel_event=cancel_event,
-            )
+        enc_ok = fn_enc(
+            flac_files,
+            stage_flac,
+            stage_opus,
+            cover_art,
+            progress_callback=ui.on_transcode_progress,
+            cancel_event=cancel_event,
+            bitrate=bitrate,
+        )
 
         if not enc_ok:
             if cancel_event.is_set():

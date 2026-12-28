@@ -835,12 +835,14 @@ def test_mainwindow_syncs_multidisc_detach_flag_for_mismatched_mbids(monkeypatch
         p0.session.disc_number = 1
         p0.session.mbid = "11111111-2222-3333-4444-555555555555"
         p0.session.mb_release_overridden = True
+        p0.session.is_disc_loaded = True
 
         p1.session.artist = "Artist"
         p1.session.title = "Shared Album"
         p1.session.disc_number = 2
         p1.session.mbid = "99999999-8888-7777-6666-555555555555"
         p1.session.mb_release_overridden = False
+        p1.session.is_disc_loaded = True
 
         w._update_batch_bar()
         assert p1.session.mb_release_overridden is True

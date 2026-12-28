@@ -184,10 +184,17 @@ class ArchiveTransactionManager:
             _, existing_ar, _, _ = parse_whipper_report(existing_log)
             existing_accurate = (existing_ar == "All tracks accurately ripped")
 
-        new_accurate = self.manifest.verification.is_accurate
-        is_partial = bool(self.manifest.tracks.missing_tracks) or (
-            self.manifest.tracks.expected_count > 0
-            and self.manifest.tracks.extracted_count < self.manifest.tracks.expected_count
+        new_accurate = bool(
+            self.manifest.verification.is_accurate
+            or self.manifest.verification.ctdb_verified
+        )
+        is_partial = (
+            bool(self.manifest.tracks.missing_tracks)
+            or (
+                self.manifest.tracks.expected_count > 0
+                and self.manifest.tracks.extracted_count < self.manifest.tracks.expected_count
+            )
+            or "(Partial" in str(self.manifest.paths.final_flac_dir or "")
         )
 
         warning: Optional[str] = None
@@ -274,9 +281,13 @@ class ArchiveTransactionManager:
 
             flac_root = (self.manifest.paths.flac_root or self.manifest.paths.output_root).resolve(strict=False)
             opus_root = (self.manifest.paths.opus_root or flac_root).resolve(strict=False)
-            is_partial = bool(self.manifest.tracks.missing_tracks) or (
-                self.manifest.tracks.expected_count > 0
-                and self.manifest.tracks.extracted_count < self.manifest.tracks.expected_count
+            is_partial = (
+                bool(self.manifest.tracks.missing_tracks)
+                or (
+                    self.manifest.tracks.expected_count > 0
+                    and self.manifest.tracks.extracted_count < self.manifest.tracks.expected_count
+                )
+                or "(Partial" in str(self.manifest.paths.final_flac_dir or "")
             )
 
             probe = self.manifest.model_copy(deep=True)

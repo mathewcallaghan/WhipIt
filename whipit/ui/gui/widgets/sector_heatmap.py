@@ -20,12 +20,14 @@ SEG_EMPTY = 0
 SEG_CLEAN = 1
 SEG_RETRY = 2
 SEG_STALL = 3
+SEG_REPAIRED = 4
 
 _SEGMENT_COLORS: dict[int, str] = {
     SEG_EMPTY: COLOR_BG_RECESS,
     SEG_CLEAN: COLOR_ACCENT_GREEN,
     SEG_RETRY: COLOR_ACCENT_AMBER,
     SEG_STALL: COLOR_ACCENT_RED,
+    SEG_REPAIRED: "#34C759",
 }
 
 
@@ -57,6 +59,9 @@ class SectorHealthHeatmap(QWidget):
         stall = sum(1 for s in self._segments if s == SEG_STALL)
         return empty, clean, retry, stall
 
+    def repaired_count(self) -> int:
+        return sum(1 for s in self._segments if s == SEG_REPAIRED)
+
     def reset(self) -> None:
         self._segments = [SEG_EMPTY] * self._num_segments
         self._total_tracks = 0
@@ -81,8 +86,10 @@ class SectorHealthHeatmap(QWidget):
 
     def _refresh_tooltip(self) -> None:
         _, clean, retry, stall = self.counts()
+        repaired = self.repaired_count()
+        extra = f", {repaired} CTDB repaired" if repaired > 0 else ""
         self.setToolTip(
-            f"Sector Health Map: {clean} clean, {retry} retried, {stall} stalled/error segment(s)"
+            f"Sector Health Map: {clean} clean, {retry} retried, {stall} stalled/error{extra} segment(s)"
         )
 
     def record_progress(
@@ -137,6 +144,23 @@ class SectorHealthHeatmap(QWidget):
         else:
             idx = 0
         self._upgrade_segment(idx, sev)
+        self._refresh_tooltip()
+        self.update()
+
+    def mark_ctdb_repaired(
+        self,
+        positions: List[Tuple[int, float]],
+        total_tracks: Optional[int] = None,
+    ) -> None:
+        if not positions:
+            return
+        if total_tracks is not None and total_tracks > 0 and self._total_tracks <= 0:
+            self._total_tracks = total_tracks
+        eff_total = self._total_tracks if self._total_tracks > 0 else max(t for t, _ in positions)
+        for track_num, pct in positions:
+            idx = self._segment_index(track_num, pct, eff_total)
+            if 0 <= idx < self._num_segments:
+                self._segments[idx] = SEG_REPAIRED
         self._refresh_tooltip()
         self.update()
 

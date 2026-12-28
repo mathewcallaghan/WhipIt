@@ -484,6 +484,7 @@ class StageMetadataService:
         user_art: Optional[Path],
         ui: UserInteractionPort,
         art_mbid: Optional[str] = None,
+        repair_callback: Optional[Callable[[Path], None]] = None,
     ) -> CandidateStagingResult:
         wf = _wf()
         fn_vrc = getattr(wf, "verify_release_candidate", val_integrity.verify_release_candidate)
@@ -522,6 +523,9 @@ class StageMetadataService:
                 error_message="Candidate staging verification failed.",
                 verification_errors=c_errs,
             )
+
+        if repair_callback is not None:
+            repair_callback(stage_flac)
 
         fn_read = getattr(wf, "read_flac_tag", val_flac.read_flac_tag)
         staged_flacs = sorted(stage_flac.glob("*.flac"))

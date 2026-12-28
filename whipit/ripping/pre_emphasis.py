@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import List, Optional
 
 from whipit.config import release_drive_locks
+from whipit.models import DiscTOCInfo
 from whipit.ripping.raw import _RE_TOC_TRACK, _terminate_proc_group
+from whipit.ripping.reports import parse_cdrdao_toc_info
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,7 @@ class PreEmphasisResult:
     cancelled: bool = False
     timed_out: bool = False
     error_message: Optional[str] = None
+    toc: Optional[DiscTOCInfo] = None
 
     @property
     def has_pre_emphasis(self) -> bool:
@@ -270,10 +273,12 @@ def detect_pre_emphasis(
             rc = proc.returncode if proc.returncode is not None else 1
             if not cancelled and not timed_out and rc == 0 and toc_path.exists() and toc_path.stat().st_size > 0:
                 tracks = parse_cdrdao_pre_emphasis_toc(toc_path)
+                toc_info = parse_cdrdao_toc_info(toc_path)
                 return PreEmphasisResult(
                     tracks=tracks,
                     source="Disc TOC / Subcode" if tracks else None,
                     scan_performed=True,
+                    toc=toc_info,
                 )
 
             if not cancelled and not timed_out and rc != 0 and not error_msg:

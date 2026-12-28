@@ -1,6 +1,7 @@
-"""WhipIt domain services for drive safety, extraction, staging, transcoding, publication, recovery, storage, and validation."""
+"""WhipIt domain services for drive safety, extraction, staging, repair, transcoding, publication, recovery, storage, and validation."""
 
 __all__ = [
+    "CTDBService",
     "DriveService",
     "ExtractionService",
     "PublicationService",
@@ -13,6 +14,9 @@ __all__ = [
 
 
 def __getattr__(name: str):
+    if name == "CTDBService":
+        from whipit.services.ctdb_service import CTDBService
+        return CTDBService
     if name == "DriveService":
         from whipit.services.drive_service import DriveService
         return DriveService

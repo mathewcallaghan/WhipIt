@@ -211,3 +211,244 @@ def test_close_event_cancels_active_rip_without_duplicate_panel_prompt(
         assert calls["wait"] == 1
     finally:
         win.deleteLater()
+
+
+def _install_mock_flac_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+    import subprocess
+    import whipit.workflow  # noqa: F401
+
+    def _track_num_from_path(p: object) -> str:
+        m = re.match(r"^(\d+)", Path(str(p)).stem)
+        return m.group(1).lstrip("0") or "1" if m else "1"
+
+    def _mock_tracks_run(cmd: list[str], *a: object, **kw: object) -> subprocess.CompletedProcess[str]:
+        t_num = _track_num_from_path(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"TRACKNUMBER={t_num}\n", stderr="")
+
+    def _mock_read_tag(f: Path, tag: str) -> str | None:
+        key = tag.upper()
+        if key == "TRACKNUMBER":
+            return _track_num_from_path(f)
+        if key in ("ARTIST", "ALBUMARTIST"):
+            return "Test Artist"
+        if key == "ALBUM":
+            return "Test Album"
+        return None
+
+    monkeypatch.setattr("whipit.validation.tracks.subprocess.run", _mock_tracks_run)
+    for mod in ("whipit.workflow", "whipit.validation.flac"):
+        monkeypatch.setattr(f"{mod}.read_flac_tag", _mock_read_tag)
+        monkeypatch.setattr(f"{mod}.write_flac_tags", lambda f, tags: True)
+        monkeypatch.setattr(f"{mod}.remove_flac_tags", lambda f, keys: True)
+        monkeypatch.setattr(f"{mod}.get_flac_duration_seconds", lambda f: 180.0)
+        monkeypatch.setattr(f"{mod}.flac_audio_sha256", lambda p: f"sha256_{Path(p).name}")
+
+
+def test_partial_rip_missing_middle_track_without_cue_or_log_stages_successfully(
+    temp_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies a 5-track partial rip missing track 3 without CUE/log infers expected_tracks=5 and stages."""
+    import threading
+    from dataclasses import dataclass
+
+    from whipit.models import AlbumMetadata
+    from whipit.services.extraction_service import ExtractionService
+    from whipit.services.stage_metadata_service import StageMetadataService
+    from whipit.ui.base import NullInteractionAdapter
+
+    _install_mock_flac_env(monkeypatch)
+
+    whipper_stage = temp_env["cache"] / "stage_missing_mid"
+    whipper_stage.mkdir(parents=True, exist_ok=True)
+    candidate_stage = temp_env["output"] / ".whipit-stage.missing_mid"
+
+    @dataclass
+    class _FakeRipRes:
+        success: bool = True
+        partial: bool = True
+        device_path: str = "/dev/sr0"
+        effective_offset: int = 6
+        speed: int = 8
+        cancelled: bool = False
+        elapsed_seconds: float = 20.0
+        average_speed_x: float = 12.0
+
+    class _FakeEngine:
+        def __init__(self, **kwargs: object) -> None:
+            self.stage_dir = Path(str(kwargs["stage_dir"]))
+
+        def run_extraction(self, **kwargs: object) -> _FakeRipRes:
+            for t_num in (1, 2, 4, 5):
+                (self.stage_dir / f"{t_num:02d}.flac").write_bytes(f"FLAC_{t_num}".encode("ascii"))
+            return _FakeRipRes()
+
+    monkeypatch.setattr("whipit.workflow.RippingEngine", _FakeEngine)
+
+    res = ExtractionService(engine_factory=_FakeEngine).extract_and_validate(
+        device_path="/dev/sr0",
+        speed=8,
+        effective_offset=6,
+        release_id=None,
+        whipper_stage=whipper_stage,
+        cache_dir=temp_env["cache"],
+        full_log_path=None,
+        auto_eject=False,
+        keep_going=True,
+        unknown_disc=True,
+        current_metadata=AlbumMetadata(artist="Test Artist", album="Test Album"),
+        ui=NullInteractionAdapter(),
+        cancel_event=threading.Event(),
+    )
+
+    assert res.success is True
+    assert res.partial is True
+    assert res.expected_tracks == 5
+    assert res.missing_tracks == [3]
+
+    staging_res = StageMetadataService().stage_candidate(
+        content_dir=res.content_dir,
+        candidate_stage=candidate_stage,
+        candidate_stage_opus=None,
+        generate_opus=False,
+        expected_tracks=res.expected_tracks,
+        flac_files=res.flac_files,
+        is_partial=res.partial,
+        metadata=res.metadata,
+        raw_tag_artist=res.raw_tag_artist,
+        raw_tag_album=res.raw_tag_album,
+        user_art=None,
+        ui=NullInteractionAdapter(),
+    )
+
+    assert staging_res.success is True
+    assert (candidate_stage / ".staged-ok").exists()
+    assert len(staging_res.flac_files) == 4
+
+
+def test_partial_rip_missing_trailing_track_with_exec_log_ignores_stub_cue(
+    temp_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies a 5-track partial rip missing track 5 uses whipper_exec.log rather than the 4-track stub CUE."""
+    import threading
+    from dataclasses import dataclass
+
+    from whipit.models import AlbumMetadata
+    from whipit.services.extraction_service import ExtractionService
+    from whipit.services.stage_metadata_service import StageMetadataService
+    from whipit.ui.base import NullInteractionAdapter
+
+    _install_mock_flac_env(monkeypatch)
+
+    whipper_stage = temp_env["cache"] / "stage_missing_tail"
+    whipper_stage.mkdir(parents=True, exist_ok=True)
+    candidate_stage = temp_env["output"] / ".whipit-stage.missing_tail"
+
+    @dataclass
+    class _FakeRipRes:
+        success: bool = True
+        partial: bool = True
+        device_path: str = "/dev/sr0"
+        effective_offset: int = 6
+        speed: int = 8
+        cancelled: bool = False
+        elapsed_seconds: float = 20.0
+        average_speed_x: float = 12.0
+
+    class _FakeEngine:
+        def __init__(self, **kwargs: object) -> None:
+            self.stage_dir = Path(str(kwargs["stage_dir"]))
+
+        def run_extraction(self, **kwargs: object) -> _FakeRipRes:
+            for t_num in (1, 2, 3, 4):
+                (self.stage_dir / f"{t_num:02d}.flac").write_bytes(f"FLAC_{t_num}".encode("ascii"))
+            (self.stage_dir / "whipper_exec.log").write_text(
+                "Reading track 4 of 5: 80 %\n",
+                encoding="utf-8",
+            )
+            return _FakeRipRes()
+
+    monkeypatch.setattr("whipit.workflow.RippingEngine", _FakeEngine)
+
+    res = ExtractionService(engine_factory=_FakeEngine).extract_and_validate(
+        device_path="/dev/sr0",
+        speed=8,
+        effective_offset=6,
+        release_id=None,
+        whipper_stage=whipper_stage,
+        cache_dir=temp_env["cache"],
+        full_log_path=None,
+        auto_eject=False,
+        keep_going=True,
+        unknown_disc=True,
+        current_metadata=AlbumMetadata(artist="Test Artist", album="Test Album"),
+        ui=NullInteractionAdapter(),
+        cancel_event=threading.Event(),
+    )
+
+    assert res.success is True
+    assert res.partial is True
+    assert res.expected_tracks == 5
+    assert res.missing_tracks == [5]
+
+    staging_res = StageMetadataService().stage_candidate(
+        content_dir=res.content_dir,
+        candidate_stage=candidate_stage,
+        candidate_stage_opus=None,
+        generate_opus=False,
+        expected_tracks=res.expected_tracks,
+        flac_files=res.flac_files,
+        is_partial=res.partial,
+        metadata=res.metadata,
+        raw_tag_artist=res.raw_tag_artist,
+        raw_tag_album=res.raw_tag_album,
+        user_art=None,
+        ui=NullInteractionAdapter(),
+    )
+
+    assert staging_res.success is True
+    assert (candidate_stage / ".staged-ok").exists()
+
+
+def test_cleanup_aborted_session_preserves_whipper_stage_when_staged_ok_missing(
+    sample_manifest,
+    temp_env: dict[str, Path],
+) -> None:
+    """Verifies cleanup_aborted_session preserves whipper_stage and discards unverified candidate_stage."""
+    from whipit.recovery import RecoveryCoordinator
+    from whipit.state_store import ManifestStore
+    from whipit.ui.base import NullInteractionAdapter
+
+    store = ManifestStore()
+    cache_disc = sample_manifest.paths.whipper_stage / "disc"
+    cache_disc.mkdir(parents=True, exist_ok=True)
+    (cache_disc / "01.flac").write_bytes(b"RAW_CACHE_FLAC")
+
+    stage_flac = sample_manifest.paths.candidate_stage / "flac"
+    stage_flac.mkdir(parents=True, exist_ok=True)
+    (stage_flac / "01.flac").write_bytes(b"STRANDED_UNVERIFIED_FLAC")
+
+    assert RecoveryCoordinator.has_staged_flacs(sample_manifest.paths.candidate_stage) is False
+
+    RecoveryCoordinator.cleanup_aborted_session(
+        manifest=sample_manifest,
+        store=store,
+        whipper_stage=sample_manifest.paths.whipper_stage,
+        candidate_stage=sample_manifest.paths.candidate_stage,
+        candidate_stage_opus=sample_manifest.paths.candidate_stage_opus,
+        ui=NullInteractionAdapter(),
+        job_id=sample_manifest.job_id,
+    )
+
+    assert sample_manifest.paths.whipper_stage.exists()
+    assert (cache_disc / "01.flac").exists()
+    assert not sample_manifest.paths.candidate_stage.exists()
+
+    (sample_manifest.paths.candidate_stage / ".staged-ok").mkdir(parents=True, exist_ok=True)
+    (sample_manifest.paths.candidate_stage / ".staged-ok").rmdir()
+    stage_flac.mkdir(parents=True, exist_ok=True)
+    (stage_flac / "01.flac").write_bytes(b"VERIFIED_FLAC")
+    (sample_manifest.paths.candidate_stage / ".staged-ok").write_text("01.flac\thash\n", encoding="utf-8")
+    assert RecoveryCoordinator.has_staged_flacs(sample_manifest.paths.candidate_stage) is True

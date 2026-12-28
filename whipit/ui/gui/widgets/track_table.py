@@ -24,6 +24,7 @@ STATUS_STALL = "[ ⚠ Stall ]"
 STATUS_MISMATCH = "[ ⚠ Mismatch ]"
 STATUS_CRC_MATCH = "[ ✓ CRC Match ]"
 STATUS_ACCURIP = "[ ✓ AccRip ]"
+STATUS_CTDB_REPAIRED = "[ ✓ CTDB Fixed ]"
 STATUS_DONE = "[ ✓ Done ]"
 STATUS_SKIPPED = "[ ✕ Skipped ]"
 STATUS_HALTED = "[ ⚠ Halted ]"
@@ -238,10 +239,26 @@ class TrackTableWidget(QTableWidget):
             tooltip=f"Drive read stalled on track {track_number}",
         )
 
+    def mark_track_ctdb_repaired(
+        self,
+        track_number: int,
+        sectors_fixed: Optional[int] = None,
+    ) -> None:
+        row = self._row_for_track(track_number)
+        if row is None:
+            return
+        detail = f" ({sectors_fixed} disc sector(s) fixed)" if sectors_fixed else ""
+        self._apply_row_status(
+            row,
+            STATUS_CTDB_REPAIRED,
+            tone="ok",
+            tooltip=f"Track {track_number} repaired bit-perfectly via CTDB{detail}",
+        )
+
     def mark_all_accurip(self) -> None:
         for row in range(self.rowCount()):
             item = self.item(row, self._status_col)
-            if item and item.text() == STATUS_SKIPPED:
+            if item and item.text() in (STATUS_SKIPPED, STATUS_CTDB_REPAIRED):
                 continue
             self._apply_row_status(
                 row,
@@ -266,6 +283,8 @@ class TrackTableWidget(QTableWidget):
             item = self.item(row, self._status_col)
             cur = item.text() if item else STATUS_PENDING
             if success:
+                if cur == STATUS_CTDB_REPAIRED:
+                    continue
                 if all_accurate and cur != STATUS_SKIPPED:
                     self._apply_row_status(
                         row,

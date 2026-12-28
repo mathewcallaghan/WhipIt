@@ -117,12 +117,18 @@ def notify_rip_success(
     is_partial: bool = False,
     generate_opus: bool = True,
     opus_bitrate: int = 192,
+    ctdb_repaired: bool = False,
+    ctdb_verified: bool = False,
 ) -> None:
     """Dispatches desktop notification and audio alert for a completed rip."""
     if is_partial:
         summary = "CD Rip Complete (Partial Archive Saved)"
+    elif ctdb_repaired:
+        summary = "CD Rip Complete (CTDB Repaired & Verified)"
     elif is_accurate:
         summary = "CD Rip Complete (AccurateRip Verified)"
+    elif ctdb_verified:
+        summary = "CD Rip Complete (CTDB Verified)"
     else:
         summary = "CD Rip Complete (Unverified)"
 

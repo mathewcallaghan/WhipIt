@@ -1,4 +1,4 @@
-"""Emergency raw sector extraction fallback using cdrdao (--paranoia-mode 0) and FLAC slicing."""
+"""Emergency raw sector extraction fallback using cdrdao (--paranoia-mode 1) and FLAC slicing."""
 
 from __future__ import annotations
 
@@ -176,7 +176,7 @@ class RawSectorExtractor:
             "read-cd",
             "--read-raw",
             "--paranoia-mode",
-            "0",
+            "1",
             "--device",
             self.device_path,
         ]

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import threading
 import uuid
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 from whipit.audio.metadata import (
     create_embedded_cover_art,
@@ -18,11 +19,20 @@ from whipit.audio.metadata import (
 )
 from whipit.audio.opus import transcode_flacs_to_opus
 from whipit.audio.replaygain import apply_replaygain
-from whipit.config import get_cache_dir, get_output_root
+from whipit.config import get_cache_dir, get_output_root, load_preferences
 from whipit.models import JobManifest, StateTransitionMode, WorkflowState, require_within_root
 from whipit.notifications import notify_rip_success
+from whipit.ripping.reports import (
+    find_primary_cue,
+    find_whipper_log,
+    parse_cdrdao_toc_info,
+    parse_cue_expected_tracks,
+    parse_toc_from_mb_lookup_url,
+    parse_toc_from_whipper_log,
+)
+from whipit.services.ctdb_service import CTDBService
 from whipit.services.publication_service import PublicationService
-from whipit.services.stage_metadata_service import StageMetadataService
+from whipit.services.stage_metadata_service import StageMetadataService, _ascii_int
 from whipit.state_store import ManifestStore
 from whipit.transaction import (
     ArchiveTransactionManager,
@@ -55,7 +65,8 @@ class RecoveryCoordinator:
     @staticmethod
     def has_staged_flacs(candidate_stage: Path) -> bool:
         stage_flac = candidate_stage / "flac"
-        return stage_flac.exists() and any(stage_flac.glob("*.flac"))
+        marker = candidate_stage / ".staged-ok"
+        return marker.exists() and stage_flac.exists() and any(stage_flac.glob("*.flac"))
 
     @staticmethod
     def has_cached_flacs(whipper_stage: Path) -> bool:
@@ -401,6 +412,39 @@ class RecoveryCoordinator:
                         shutil.rmtree(stage_flac, ignore_errors=True)
                     shutil.copytree(content_dir, stage_flac)
                     (stage_flac / "whipper_exec.log").unlink(missing_ok=True)
+                    if (
+                        manifest.tracks.toc is not None
+                        and not manifest.verification.is_accurate
+                        and not manifest.tracks.missing_tracks
+                        and not manifest.verification.ctdb_checked
+                        and getattr(load_preferences(), "enable_ctdb_repair", True)
+                    ):
+                        drive_off = manifest.device.read_offset
+                        fb_offsets = [0, drive_off] if (drive_off is not None and drive_off != 0) else [0]
+                        ctdb_res = CTDBService().attempt_repair(
+                            stage_flac=stage_flac,
+                            raw_source_dir=content_dir,
+                            toc=manifest.tracks.toc,
+                            accuraterip_summary=manifest.verification.accuraterip_summary,
+                            missing_tracks=manifest.tracks.missing_tracks,
+                            mismatched_tracks=manifest.tracks.mismatched_tracks,
+                            enabled=True,
+                            fallback_offsets=fb_offsets,
+                            ui=effective_ui,
+                        )
+                        if ctdb_res.attempted:
+                            manifest.verification.ctdb_checked = True
+                            manifest.verification.ctdb_verified = ctdb_res.verified
+                            manifest.verification.ctdb_repaired = ctdb_res.repaired
+                            manifest.verification.ctdb_sectors_fixed = ctdb_res.sectors_fixed
+                            manifest.verification.ctdb_samples_fixed = ctdb_res.samples_fixed
+                            manifest.verification.ctdb_repaired_tracks = list(ctdb_res.repaired_tracks)
+                            manifest.verification.ctdb_repaired_positions = list(ctdb_res.repaired_positions)
+                            manifest.verification.ctdb_confidence = ctdb_res.confidence
+                            manifest.verification.ctdb_error_message = ctdb_res.error_message
+                            if ctdb_res.verified:
+                                manifest.verification.is_unverified = False
+                            self.store.save(manifest)
                     restaged_flacs = sorted(stage_flac.glob("*.flac"))
                     if any(read_flac_tag(f, "TRACKNUMBER") for f in restaged_flacs):
                         stage_svc = StageMetadataService()
@@ -464,13 +508,114 @@ class RecoveryCoordinator:
             ):
                 return False, ["Candidate stage failed its integrity re-check; refusing to publish."]
 
-            is_partial = bool(manifest.tracks.missing_tracks) or (
-                manifest.tracks.expected_count > 0 and len(c_flacs) < manifest.tracks.expected_count
+            effective_expected = manifest.tracks.expected_count
+            extracted_track_numbers: Set[int] = set()
+            max_extracted_track = 0
+            inferred_from_tags = 0
+
+            for f in c_flacs:
+                raw_tn = read_flac_tag(f, "TRACKNUMBER") or ""
+                num = _ascii_int(raw_tn)
+                if num is None:
+                    m_fn = re.match(r"^(\d+)", f.stem)
+                    if m_fn:
+                        num = int(m_fn.group(1))
+                if num:
+                    extracted_track_numbers.add(num)
+                    if num > max_extracted_track:
+                        max_extracted_track = num
+
+                if inferred_from_tags == 0:
+                    raw_tot = read_flac_tag(f, "TOTALTRACKS") or read_flac_tag(f, "TRACKTOTAL")
+                    tot = _ascii_int(raw_tot)
+                    if tot:
+                        inferred_from_tags = tot
+                    elif "/" in raw_tn:
+                        tot_from_slash = _ascii_int(raw_tn.split("/", 1)[1])
+                        if tot_from_slash:
+                            inferred_from_tags = tot_from_slash
+
+            inferred_expected = inferred_from_tags
+            if inferred_expected == 0 and manifest.tracks.toc is not None:
+                inferred_expected = manifest.tracks.toc.last_audio_track - manifest.tracks.toc.first_track + 1
+
+            if inferred_expected == 0:
+                cue_file = find_primary_cue(manifest.paths.whipper_stage) or find_primary_cue(stage_flac)
+                if cue_file:
+                    inferred_expected = parse_cue_expected_tracks(cue_file)
+
+            if inferred_expected == 0:
+                toc_files = (
+                    (sorted(manifest.paths.whipper_stage.rglob("*.toc")) if manifest.paths.whipper_stage.exists() else [])
+                    or sorted(stage_flac.glob("*.toc"))
+                )
+                if toc_files:
+                    toc_info = parse_cdrdao_toc_info(toc_files[0])
+                    if toc_info:
+                        inferred_expected = toc_info.last_audio_track - toc_info.first_track + 1
+
+            if inferred_expected == 0:
+                log_file = find_whipper_log(manifest.paths.whipper_stage) or find_whipper_log(stage_flac)
+                if log_file:
+                    log_toc = parse_toc_from_whipper_log(log_file)
+                    if log_toc:
+                        inferred_expected = log_toc.last_audio_track - log_toc.first_track + 1
+
+            if inferred_expected == 0 and manifest.paths.whipper_stage.exists():
+                exec_logs = [manifest.paths.whipper_stage / "whipper_exec.log"]
+                if not exec_logs[0].exists():
+                    exec_logs = sorted(manifest.paths.whipper_stage.rglob("whipper_exec.log"))
+                for exec_log in exec_logs:
+                    if exec_log.is_file():
+                        m_tot = re.findall(
+                            r"(?:Reading|Copying|Ripping)\s+track\s+\d+\s+of\s+(\d+)",
+                            exec_log.read_text(encoding="utf-8", errors="replace"),
+                            re.IGNORECASE,
+                        )
+                        if m_tot:
+                            inferred_expected = max(int(t) for t in m_tot)
+                            break
+
+            if inferred_expected == 0 and manifest.metadata.musicbrainz_lookup_url:
+                url_toc = parse_toc_from_mb_lookup_url(manifest.metadata.musicbrainz_lookup_url)
+                if url_toc:
+                    inferred_expected = url_toc.last_audio_track - url_toc.first_track + 1
+
+            if candidate_incomplete:
+                effective_expected = max(effective_expected, inferred_expected)
+            elif effective_expected == 0:
+                effective_expected = inferred_expected
+
+            tracks_updated = manifest.tracks.extracted_count != len(c_flacs)
+            manifest.tracks.extracted_count = len(c_flacs)
+            if effective_expected > manifest.tracks.expected_count:
+                manifest.tracks.expected_count = effective_expected
+                tracks_updated = True
+
+            if (
+                effective_expected > 0
+                and not manifest.tracks.missing_tracks
+                and len(extracted_track_numbers) > 0
+                and (len(extracted_track_numbers) == len(c_flacs) or len(c_flacs) < effective_expected)
+            ):
+                missing = [i for i in range(1, effective_expected + 1) if i not in extracted_track_numbers]
+                if missing:
+                    manifest.tracks.missing_tracks = missing
+                    tracks_updated = True
+
+            if tracks_updated:
+                self.store.save(manifest)
+
+            is_partial = (
+                bool(manifest.tracks.missing_tracks)
+                or (effective_expected > 0 and len(c_flacs) < effective_expected)
+                or (effective_expected == 0 and max_extracted_track > len(c_flacs))
+                or (candidate_incomplete and effective_expected == 0)
             )
             cand_ok, cand_errs = verify_release_candidate(
                 stage_flac,
                 expected_count=len(c_flacs),
-                total_tracks=manifest.tracks.expected_count or None,
+                total_tracks=effective_expected or None,
                 allow_partial=is_partial,
             )
             if not cand_ok:
@@ -515,23 +660,14 @@ class RecoveryCoordinator:
                 if cover_art and cover_art.exists():
                     replicate_art_to_opus(stage_flac, stage_opus)
                 opus_bitrate = getattr(manifest.paths, "opus_bitrate", 192)
-                try:
-                    enc_ok = transcode_flacs_to_opus(
-                        c_flacs,
-                        stage_flac,
-                        stage_opus,
-                        embed_art or cover_art,
-                        progress_callback=effective_ui.on_transcode_progress,
-                        bitrate=opus_bitrate,
-                    )
-                except TypeError:
-                    enc_ok = transcode_flacs_to_opus(
-                        c_flacs,
-                        stage_flac,
-                        stage_opus,
-                        embed_art or cover_art,
-                        progress_callback=effective_ui.on_transcode_progress,
-                    )
+                enc_ok = transcode_flacs_to_opus(
+                    c_flacs,
+                    stage_flac,
+                    stage_opus,
+                    embed_art or cover_art,
+                    progress_callback=effective_ui.on_transcode_progress,
+                    bitrate=opus_bitrate,
+                )
                 if embed_art_temp and embed_art_temp.exists():
                     embed_art_temp.unlink(missing_ok=True)
                 if not enc_ok:
@@ -608,11 +744,13 @@ class RecoveryCoordinator:
                 album=manifest.metadata.album,
                 output_dir=final_dir,
                 track_count=len(c_flacs),
-                is_accurate=manifest.verification.is_accurate,
+                is_accurate=bool(manifest.verification.is_accurate or manifest.verification.ctdb_verified),
                 cover_art=published_art,
                 is_partial=is_partial,
                 generate_opus=manifest.paths.generate_opus,
                 opus_bitrate=getattr(manifest.paths, "opus_bitrate", 192),
+                ctdb_repaired=manifest.verification.ctdb_repaired,
+                ctdb_verified=manifest.verification.ctdb_verified,
             )
 
             return True, [f"Successfully published archive to {final_dir}"]

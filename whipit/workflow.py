@@ -21,6 +21,7 @@ from whipit.config import (
     get_drive_max_speed,
     get_log_dir,
     get_stored_drive_offset,
+    load_preferences,
     release_drive_locks,
 )
 from whipit.inhibit import unmount_cdda_device
@@ -38,6 +39,7 @@ from whipit.models import (
 )
 from whipit.notifications import notify_rip_failed, notify_rip_success
 from whipit.ripping.engine import RippingEngine
+from whipit.services.ctdb_service import CTDBService, CTDBServiceResult
 from whipit.services.extraction_service import (
     ExtractionService,
 )
@@ -56,7 +58,13 @@ from whipit.ui.base import LogLevel, NullInteractionAdapter, UserInteractionPort
 
 from whipit.audio.opus import transcode_flacs_to_opus
 from whipit.audio.replaygain import apply_replaygain
-from whipit.ripping.reports import find_primary_cue, find_whipper_log, parse_cue_expected_tracks, parse_whipper_report
+from whipit.ripping.reports import (
+    find_primary_cue,
+    find_whipper_log,
+    parse_cue_expected_tracks,
+    parse_toc_from_mb_lookup_url,
+    parse_whipper_report,
+)
 from whipit.services.extraction_service import _ascii_int, _cue_escape
 from whipit.transaction import ArchiveTransactionManager, TransactionError
 from whipit.naming import sanitize_filename
@@ -107,6 +115,8 @@ class RipWorkflowCoordinator:
         storage_service: Optional[StorageService] = None,
         recovery_service: Any = None,
         validation_service: Optional[ValidationService] = None,
+        ctdb_service: Optional[CTDBService] = None,
+        enable_ctdb_repair: Optional[bool] = None,
     ) -> None:
         self.device_path = device
         self.speed = speed
@@ -135,6 +145,8 @@ class RipWorkflowCoordinator:
         self.storage_service = storage_service or StorageService()
         self.recovery_service = recovery_service or RecoveryService
         self.validation_service = validation_service or ValidationService()
+        self.ctdb_service = ctdb_service or CTDBService()
+        self.enable_ctdb_repair = enable_ctdb_repair
 
         self.job_id = str(uuid.uuid4())
         self.cache_dir = get_cache_dir()
@@ -153,6 +165,7 @@ class RipWorkflowCoordinator:
         self.manifest = self._initialize_manifest()
         if initial_metadata:
             self.manifest.metadata = initial_metadata
+        self._seed_manifest_toc_and_expected_count()
         self.store.save(self.manifest)
 
     @property
@@ -198,6 +211,20 @@ class RipWorkflowCoordinator:
             full_log=get_log_dir() / f"{self.job_id}_full.log",
             error_log=get_log_dir() / f"{self.job_id}_error.log",
         )
+
+    def _seed_manifest_toc_and_expected_count(self) -> None:
+        if self.manifest.tracks.toc is None:
+            last_toc = getattr(self.extraction_service, "_last_inspected_toc", None)
+            if isinstance(last_toc, tuple) and len(last_toc) == 2 and last_toc[0] == self.device_path:
+                self.manifest.tracks.toc = last_toc[1]
+            elif self.manifest.metadata.musicbrainz_lookup_url:
+                url_toc = parse_toc_from_mb_lookup_url(self.manifest.metadata.musicbrainz_lookup_url)
+                if url_toc is not None:
+                    self.manifest.tracks.toc = url_toc
+        if self.manifest.tracks.expected_count == 0 and self.manifest.tracks.toc is not None:
+            self.manifest.tracks.expected_count = (
+                self.manifest.tracks.toc.last_audio_track - self.manifest.tracks.toc.first_track + 1
+            )
 
     def _transition(self, new_state: WorkflowState, mode: StateTransitionMode = StateTransitionMode.STRICT) -> None:
         self.manifest.transition_to(new_state, mode=mode)
@@ -304,12 +331,19 @@ class RipWorkflowCoordinator:
             min_output_bytes=min_output_bytes,
         )
 
-    def run_workflow(self, keep_going: bool = False, unknown_disc: bool = False, overwrite: bool = False) -> WorkflowResult:
+    def run_workflow(
+        self,
+        keep_going: bool = False,
+        unknown_disc: bool = False,
+        overwrite: bool = False,
+        raw_rescue: bool = False,
+    ) -> WorkflowResult:
         try:
             return self._run_workflow_impl(
                 keep_going=keep_going,
                 unknown_disc=unknown_disc,
                 overwrite=overwrite,
+                raw_rescue=raw_rescue,
             )
         except (KeyboardInterrupt, WorkflowCancelledError):
             self.ui.on_log(LogLevel.WARN, "Workflow cancelled by user.")
@@ -373,7 +407,13 @@ class RipWorkflowCoordinator:
                 except Exception as exc:
                     logger.warning("Error releasing drive locks for %s: %s", active_dev, exc)
 
-    def _run_workflow_impl(self, keep_going: bool = False, unknown_disc: bool = False, overwrite: bool = False) -> WorkflowResult:
+    def _run_workflow_impl(
+        self,
+        keep_going: bool = False,
+        unknown_disc: bool = False,
+        overwrite: bool = False,
+        raw_rescue: bool = False,
+    ) -> WorkflowResult:
         wf = _wf()
         fn_unmount = getattr(wf, "unmount_cdda_device", unmount_cdda_device)
         fn_notify_fail = getattr(wf, "notify_rip_failed", notify_rip_failed)
@@ -414,6 +454,7 @@ class RipWorkflowCoordinator:
 
         self.release_id = resolved_rid
         self.manifest.metadata = resolved_meta
+        self._seed_manifest_toc_and_expected_count()
         self.store.save(self.manifest)
 
         if self.cancel_event.is_set():
@@ -435,6 +476,7 @@ class RipWorkflowCoordinator:
             auto_eject=self.auto_eject,
             keep_going=keep_going,
             unknown_disc=unknown_disc,
+            raw_rescue=raw_rescue,
             current_metadata=self.manifest.metadata,
             ui=self.ui,
             cancel_event=self.cancel_event,
@@ -469,6 +511,8 @@ class RipWorkflowCoordinator:
         self.manifest.tracks.sequence_valid = rip_res.sequence_valid
         self.manifest.tracks.total_audio_seconds = rip_res.total_audio_seconds
         self.manifest.tracks.missing_tracks = rip_res.missing_tracks
+        self.manifest.tracks.mismatched_tracks = list(rip_res.mismatched_tracks)
+        self.manifest.tracks.toc = rip_res.toc
         self.manifest.tracks.rip_elapsed_seconds = rip_res.elapsed_seconds
         self.manifest.tracks.average_speed_x = rip_res.average_speed_x
         self.manifest.verification.health_status = rip_res.health_status
@@ -490,6 +534,37 @@ class RipWorkflowCoordinator:
         stage_kwargs: dict[str, Any] = {}
         if art_mbid and not self.manifest.metadata.musicbrainz_id:
             stage_kwargs["art_mbid"] = art_mbid
+
+        effective_ctdb = (
+            self.enable_ctdb_repair
+            if self.enable_ctdb_repair is not None
+            else getattr(load_preferences(), "enable_ctdb_repair", True)
+        )
+        ctdb_holder: List[CTDBServiceResult] = []
+
+        def _repair_hook(stage_flac_dir: Path) -> None:
+            if rip_res.partial or rip_res.content_dir is None:
+                return
+            drive_off = (
+                rip_res.effective_offset
+                if rip_res.effective_offset is not None
+                else self.manifest.device.read_offset
+            )
+            fb_offsets = [0, drive_off] if (drive_off is not None and drive_off != 0) else [0]
+            res = self.ctdb_service.attempt_repair(
+                stage_flac=stage_flac_dir,
+                raw_source_dir=rip_res.content_dir,
+                toc=rip_res.toc,
+                accuraterip_summary=rip_res.accuraterip_summary,
+                missing_tracks=rip_res.missing_tracks,
+                mismatched_tracks=rip_res.mismatched_tracks,
+                enabled=bool(effective_ctdb),
+                fallback_offsets=fb_offsets,
+                ui=self.ui,
+                cancel_event=self.cancel_event,
+            )
+            ctdb_holder.append(res)
+
         staging_res = self.stage_metadata_service.stage_candidate(
             content_dir=rip_res.content_dir,
             candidate_stage=self.candidate_stage,
@@ -503,8 +578,30 @@ class RipWorkflowCoordinator:
             raw_tag_album=rip_res.raw_tag_album,
             user_art=self.ui.get_cover_art(),
             ui=self.ui,
+            repair_callback=_repair_hook,
             **stage_kwargs,
         )
+
+        if self.cancel_event.is_set() or (ctdb_holder and ctdb_holder[0].cancelled):
+            self._transition(WorkflowState.ABORTED)
+            self.cleanup_aborted_session()
+            return WorkflowResult.ABORTED
+
+        if ctdb_holder and ctdb_holder[0].attempted:
+            cres = ctdb_holder[0]
+            self.manifest.verification.ctdb_checked = True
+            self.manifest.verification.ctdb_verified = cres.verified
+            self.manifest.verification.ctdb_repaired = cres.repaired
+            self.manifest.verification.ctdb_sectors_fixed = cres.sectors_fixed
+            self.manifest.verification.ctdb_samples_fixed = cres.samples_fixed
+            self.manifest.verification.ctdb_repaired_tracks = list(cres.repaired_tracks)
+            self.manifest.verification.ctdb_repaired_positions = list(cres.repaired_positions)
+            self.manifest.verification.ctdb_confidence = cres.confidence
+            self.manifest.verification.ctdb_error_message = cres.error_message
+            if cres.verified:
+                self.manifest.verification.is_unverified = False
+            self.store.save(self.manifest)
+            self.ui.on_state_changed(self.manifest.state, self.manifest)
 
         if not staging_res.success:
             msg = staging_res.error_message or "Candidate staging verification failed."
@@ -551,25 +648,15 @@ class RipWorkflowCoordinator:
                 return WorkflowResult.ABORTED
 
             if self.generate_opus and stage_opus:
-                try:
-                    enc_ok, enc_err = self.transcode_service.transcode_opus(
-                        c_flacs,
-                        stage_flac,
-                        stage_opus,
-                        embed_art or cover_art,
-                        self.ui,
-                        self.cancel_event,
-                        bitrate=self.opus_bitrate,
-                    )
-                except TypeError:
-                    enc_ok, enc_err = self.transcode_service.transcode_opus(
-                        c_flacs,
-                        stage_flac,
-                        stage_opus,
-                        embed_art or cover_art,
-                        self.ui,
-                        self.cancel_event,
-                    )
+                enc_ok, enc_err = self.transcode_service.transcode_opus(
+                    c_flacs,
+                    stage_flac,
+                    stage_opus,
+                    embed_art or cover_art,
+                    self.ui,
+                    self.cancel_event,
+                    bitrate=self.opus_bitrate,
+                )
                 if not enc_ok:
                     if self.cancel_event.is_set():
                         self.ui.on_log(LogLevel.WARN, "Opus transcoding cancelled by user.")
@@ -716,8 +803,15 @@ class RipWorkflowCoordinator:
             self.stage_metadata_service.replicate_multidisc_artwork(dest, published_art)
 
         speed_summary = f" [avg speed {rip_res.average_speed_x:.1f}x]" if rip_res.average_speed_x else ""
-        if not rip_res.partial and self.manifest.verification.is_accurate:
-            self.ui.on_log(LogLevel.OK, f"Complete! Saved to: {final_dir}{speed_summary}")
+        is_verified = bool(self.manifest.verification.is_accurate or self.manifest.verification.ctdb_verified)
+        if not rip_res.partial and is_verified:
+            if self.manifest.verification.ctdb_repaired:
+                self.ui.on_log(
+                    LogLevel.OK,
+                    f"Complete! CTDB repaired & verified. Saved to: {final_dir}{speed_summary}",
+                )
+            else:
+                self.ui.on_log(LogLevel.OK, f"Complete! Saved to: {final_dir}{speed_summary}")
             fn_notify_ok(
                 artist=self.manifest.metadata.artist,
                 album=self.manifest.metadata.album,
@@ -728,6 +822,8 @@ class RipWorkflowCoordinator:
                 is_partial=False,
                 generate_opus=self.generate_opus,
                 opus_bitrate=self.opus_bitrate,
+                ctdb_repaired=self.manifest.verification.ctdb_repaired,
+                ctdb_verified=self.manifest.verification.ctdb_verified,
             )
             res = WorkflowResult.SUCCESS
         elif not rip_res.partial:

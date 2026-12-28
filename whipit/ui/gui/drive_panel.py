@@ -65,6 +65,7 @@ from whipit.ripping.pre_emphasis import format_pre_emphasis_tracks
 from whipit.ripping.whipper import (
     AccurateRipSummaryEvent,
     AlbumHeaderEvent,
+    CTDBRepairEvent,
     ChecksumMatchEvent,
     DiscTOCEvent,
     DriveStallEvent,
@@ -659,12 +660,25 @@ class DrivePanel(QWidget):
                 if prev_drive_st == CDS_TRAY_OPEN:
                     self.is_tray_open = False
                 self.disc_status_badge.setText("Tray Empty")
+            has_stale_session = (
+                self.session.artist != "Unknown Artist"
+                or self.session.title != "Unknown Album"
+                or self.session.mbid is not None
+                or bool(self.session.tracks)
+            )
+            should_reset_session = (
+                self._current_step_key != "COMMITTED"
+                and not (self.identify_worker and self.identify_worker.isRunning())
+                and (not self._disc_was_ejected or has_stale_session)
+            )
             self.eject_btn.setText(self._format_eject_btn_text())
             self.start_btn.setEnabled(False)
             self.drive_state = DriveState.EMPTY
             self.session.is_disc_loaded = False
             self._disc_was_ejected = True
             self._disc_identified = False
+            if should_reset_session:
+                self._reset_disc_state(clear_user_art=True)
             self.disc_status_badge.setStyleSheet(STATUS_BADGE_EMPTY)
             self.status_changed.emit(self.device_path, "Tray Open" if self.is_tray_open else "Empty")
             if self._current_step_key != "COMMITTED":
@@ -726,14 +740,14 @@ class DrivePanel(QWidget):
         self.offset_badge.setObjectName("offsetBadge")
         hw_pills_row.addWidget(self.offset_badge)
 
-        self.uncataloged_badge = QLabel("ℹ Uncataloged Disc")
+        self.uncataloged_badge = QLabel("ℹ Uncatalogued CD")
         self.uncataloged_badge.setObjectName("uncatalogedBadge")
         self.uncataloged_badge.setFont(pill_font)
         self.uncataloged_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.uncataloged_badge.setFixedHeight(22)
         self.uncataloged_badge.setStyleSheet(LED_PILL_UNCATALOGED)
         self.uncataloged_badge.setToolTip(
-            "This disc TOC was not found in MusicBrainz.\n"
+            "This disc Table of Contents was not found in MusicBrainz.\n"
             "Ripping will proceed with generic or custom metadata tags."
         )
         self.uncataloged_badge.setVisible(False)
@@ -786,35 +800,53 @@ class DrivePanel(QWidget):
             pipeline_layout.addWidget(badge, stretch=1)
         layout.addWidget(pipeline_frame)
 
-        # Extraction Options (optional overrides; automatic prompts handle defaults)
+        # Ripping Overrides (concise labels; full explanations in hover tooltips)
         chk_row = QHBoxLayout()
-        chk_row.setSpacing(12)
-        opts_lbl = QLabel("Optional Overrides:")
+        chk_row.setSpacing(10)
+        opts_lbl = QLabel("Ripping Overrides:")
         opts_lbl.setStyleSheet(STYLE_LABEL_MUTED_BOLD)
         opts_lbl.setToolTip(
-            "These options are optional — WhipIt automatically prompts you if a disc is "
-            "scratched, uncataloged, or already exists in your library."
+            "Configure alternative ripping behaviours before starting.\n"
+            "WhipIt also prompts you automatically if a disc is scratched, unrecognised, or already in your library."
         )
         chk_row.addWidget(opts_lbl)
 
-        self.keep_going_chk = QCheckBox("Skip unreadable sectors")
+        self.keep_going_chk = QCheckBox("Skip bad tracks")
         self.keep_going_chk.setToolTip(
-            "Only needed for visibly scratched discs.\n"
-            "Continues extracting remaining tracks if a sector cannot be read cleanly.\n"
-            "By default, WhipIt pauses on errors so you can retry slower, clean the disc, or switch drives."
+            "Keeps two-pass secure verification enabled, skipping any track that fails\n"
+            "after max retries instead of aborting the whole album."
         )
-        self.unknown_chk = QCheckBox("Allow uncataloged disc")
+
+        self.raw_rescue_chk = QCheckBox("Raw Rescue")
+        self.raw_rescue_chk.setToolTip(
+            "Reads the entire disc in a single continuous unverified stream without error-correction\n"
+            "retries to prevent drive stalls on copy-protected or heavily scuffed CDs.\n"
+            "When paired with CTDB, bit-perfect accuracy can still be verified and repaired automatically."
+        )
+        import shutil as _sh
+        has_raw_tool = bool(_sh.which("cdrdao"))
+        self.raw_rescue_chk.setEnabled(has_raw_tool)
+        if not has_raw_tool:
+            self.raw_rescue_chk.setToolTip(
+                "Unavailable because the raw disc-reading component is not installed on this system."
+            )
+
+        self.unknown_chk = QCheckBox("Rip uncatalogued CD")
         self.unknown_chk.setToolTip(
-            "Rips discs not found in MusicBrainz using generic or custom-edited tags.\n"
-            "Automatically enabled when an uncataloged CD is detected or when you edit metadata."
+            "Use custom or generic track titles for CDs not listed in MusicBrainz.\n"
+            "Audio files will be tagged with generic titles (Track 01, Track 02) or any custom\n"
+            "details you enter via 'Edit Info...'. Automatically enabled when an unrecognised disc is inserted."
         )
-        self.overwrite_chk = QCheckBox("Replace existing album folder")
+
+        self.overwrite_chk = QCheckBox("Overwrite existing")
         self.overwrite_chk.setToolTip(
-            "Replaces an existing destination folder for this album without prompting\n"
-            "(a backup is preserved during publication).\n"
-            "By default, WhipIt asks whether to save alongside or replace."
+            "Overwrite existing album folder without prompting.\n"
+            "Replaces an existing album folder in your music library automatically;\n"
+            "a temporary safety backup of the previous rip is retained during publication in case of errors."
         )
+
         chk_row.addWidget(self.keep_going_chk)
+        chk_row.addWidget(self.raw_rescue_chk)
         chk_row.addWidget(self.unknown_chk)
         chk_row.addWidget(self.overwrite_chk)
         chk_row.addStretch(1)
@@ -1203,6 +1235,7 @@ class DrivePanel(QWidget):
         self._disc_was_ejected = False
         self._disc_identified = True
         self.keep_going_chk.setChecked(False)
+        self.raw_rescue_chk.setChecked(False)
 
         self.album_title_lbl.setText(self.session.display_title)
         self._populate_track_table(self.session.tracks)
@@ -1354,10 +1387,7 @@ class DrivePanel(QWidget):
 
         self._render_cover_art_placeholder("Searching\nCover Art Archive...")
         WorkerClass = _get_override("CoverArtWorker", CoverArtWorker)
-        try:
-            self.cover_worker = WorkerClass(mbid, alternate_mbids=alternate_mbids, parent=None)
-        except TypeError:
-            self.cover_worker = WorkerClass(mbid, parent=None)
+        self.cover_worker = WorkerClass(mbid, alternate_mbids=alternate_mbids, parent=None)
         tracker = _get_override("_track_detached_worker", lambda w: w)
         tracker(self.cover_worker)
         self.cover_worker.cover_found.connect(self._on_cover_art_found)
@@ -1789,6 +1819,7 @@ class DrivePanel(QWidget):
     def _reset_disc_state(self, clear_user_art: bool = True) -> None:
         self.session.reset(keep_user_art=not clear_user_art and self.session.art_is_user_selected)
         self.unknown_chk.setChecked(False)
+        self.raw_rescue_chk.setChecked(False)
         self._safe_speed_override = None
         self._copy_protected_from_meta = False
         self._pre_emphasis_acknowledged = False
@@ -1813,7 +1844,7 @@ class DrivePanel(QWidget):
         self.album_title_lbl.setText("Ready to rip Audio CD")
         self.verification_lbl.setText("")
         self.verification_lbl.setVisible(False)
-        self.uncataloged_badge.setText("ℹ Uncataloged Disc")
+        self.uncataloged_badge.setText("ℹ Uncatalogued CD")
         self.uncataloged_badge.setStyleSheet(LED_PILL_UNCATALOGED)
         self.uncataloged_badge.setToolTip(
             "This disc TOC was not found in MusicBrainz.\n"
@@ -2066,7 +2097,7 @@ class DrivePanel(QWidget):
                 )
             elif is_uncataloged:
                 self.unknown_chk.setChecked(True)
-                self.uncataloged_badge.setText("ℹ Uncataloged Disc")
+                self.uncataloged_badge.setText("ℹ Uncatalogued CD")
                 self.uncataloged_badge.setStyleSheet(LED_PILL_UNCATALOGED)
                 self.uncataloged_badge.setToolTip(
                     "This disc TOC was not found in MusicBrainz.\n"
@@ -2074,7 +2105,7 @@ class DrivePanel(QWidget):
                 )
                 self.uncataloged_badge.setVisible(True)
                 self.phase_detail_lbl.setText(
-                    f"ℹ {err} Uncataloged mode enabled (or click Edit Info to enter titles)."
+                    f"ℹ {err} Uncatalogued mode enabled (or click Edit Info to enter titles)."
                 )
             else:
                 self.uncataloged_badge.setVisible(False)
@@ -2207,6 +2238,7 @@ class DrivePanel(QWidget):
             keep_going=self.keep_going_chk.isChecked(),
             unknown_disc=self.unknown_chk.isChecked(),
             overwrite=self.overwrite_chk.isChecked(),
+            raw_rescue=self.raw_rescue_chk.isChecked(),
             initial_metadata=init_meta,
             parent=None,
         )
@@ -2552,10 +2584,72 @@ class DrivePanel(QWidget):
     def _update_verification_display(self, v) -> None:
         if not v:
             return
+        ctdb_repaired = bool(getattr(v, "ctdb_repaired", False))
+        ctdb_verified = bool(getattr(v, "ctdb_verified", False))
+        is_acc = bool(getattr(v, "is_accurate", False))
+        if ctdb_repaired:
+            sectors = int(getattr(v, "ctdb_sectors_fixed", 0) or 0)
+            samples = int(getattr(v, "ctdb_samples_fixed", 0) or 0)
+            tracks = list(getattr(v, "ctdb_repaired_tracks", ()) or ())
+            conf = getattr(v, "ctdb_confidence", None)
+            tracks_str = ", ".join(str(t) for t in tracks) if tracks else "N/A"
+            conf_str = f" (confidence {conf})" if conf is not None else ""
+            text = f"✓ CTDB: {sectors} Sectors Fixed (Bit-Perfect)"
+            style = VERIFICATION_BADGE_ACCURATE
+            tip = (
+                f"Automatically repaired {sectors} damaged sector(s) ({samples} stereo samples)\n"
+                f"on track(s) {tracks_str} using CUETools Database parity{conf_str}.\n"
+                "Post-repair audio matched CTDB whole-disc CRC32 bit-for-bit."
+            )
+            self.verification_lbl.setText(text)
+            self.verification_lbl.setStyleSheet(style)
+            self.verification_lbl.setToolTip(tip)
+            self.verification_lbl.setVisible(True)
+            if self.rip_progress_bar.value() == 100:
+                self.rip_progress_bar.setFormat(f"CTDB: {sectors} Sectors Fixed (Bit-Perfect)")
+            return
+
+        if ctdb_verified and not is_acc:
+            conf = getattr(v, "ctdb_confidence", None)
+            conf_str = f" (confidence {conf})" if conf is not None else ""
+            self.verification_lbl.setText("✓ CTDB: Verified (Bit-Perfect)")
+            self.verification_lbl.setStyleSheet(VERIFICATION_BADGE_ACCURATE)
+            self.verification_lbl.setToolTip(
+                f"Audio verified bit-perfect against CUETools Database{conf_str}."
+            )
+            self.verification_lbl.setVisible(True)
+            if self.rip_progress_bar.value() == 100:
+                self.rip_progress_bar.setFormat("CTDB: Verified (Bit-Perfect)")
+            return
+
         summary = getattr(v, "accuraterip_summary", None) or ""
-        is_acc = getattr(v, "is_accurate", False)
         health = getattr(v, "health_status", None)
         text, style, tip = format_accuraterip_verdict(summary, is_accurate=is_acc, health_status=health)
+
+        ctdb_checked = bool(getattr(v, "ctdb_checked", False))
+        ctdb_err = getattr(v, "ctdb_error_message", None)
+        if ctdb_checked and not ctdb_verified and not is_acc and ctdb_err:
+            if "exceed" in ctdb_err.lower():
+                ctdb_badge = "CTDB: Damage exceeds parity limit"
+            elif "not found" in ctdb_err.lower():
+                ctdb_badge = "CTDB: Not in database"
+            elif "no parity" in ctdb_err.lower():
+                ctdb_badge = "CTDB: No parity available"
+            else:
+                ctdb_badge = "CTDB: Unrepairable"
+
+            if text:
+                text = f"{text} · {ctdb_badge}"
+            else:
+                text = f"⚠ {ctdb_badge}"
+                style = VERIFICATION_BADGE_UNVERIFIED
+
+            ctdb_note = (
+                f"\n\nCUETools Database (CTDB) Repair:\n"
+                f"• {ctdb_err}\n"
+                "• All-or-nothing guarantee: Partial patches are discarded to prevent audio corruption."
+            )
+            tip = (tip + ctdb_note) if tip else ctdb_note.strip()
         if text:
             self.verification_lbl.setText(text)
             self.verification_lbl.setStyleSheet(style)
@@ -2649,6 +2743,16 @@ class DrivePanel(QWidget):
             WorkflowState.COMMITTED,
         ):
             self._update_verification_display(manifest.verification)
+            if manifest.verification.ctdb_repaired_positions:
+                self.sector_heatmap.mark_ctdb_repaired(
+                    list(manifest.verification.ctdb_repaired_positions),
+                    total_tracks=manifest.tracks.expected_count or len(self.session.tracks) or None,
+                )
+            for t_num in (manifest.verification.ctdb_repaired_tracks or ()):
+                self.track_table.mark_track_ctdb_repaired(
+                    t_num,
+                    sectors_fixed=manifest.verification.ctdb_sectors_fixed,
+                )
             if manifest.verification.is_accurate:
                 self.track_table.mark_all_accurip()
             if manifest.tracks.missing_tracks:
@@ -2774,6 +2878,34 @@ class DrivePanel(QWidget):
                     )
         elif isinstance(event, ChecksumMatchEvent):
             self.track_table.mark_track_crc(event.track, event.matched)
+        elif isinstance(event, CTDBRepairEvent):
+            if event.repaired:
+                if event.repaired_positions:
+                    self.sector_heatmap.mark_ctdb_repaired(
+                        list(event.repaired_positions),
+                        total_tracks=len(self.session.tracks) or None,
+                    )
+                for t_num in event.repaired_tracks:
+                    self.track_table.mark_track_ctdb_repaired(t_num, sectors_fixed=event.sectors_fixed)
+                tracks_str = ", ".join(str(t) for t in event.repaired_tracks) or "N/A"
+                conf_str = f" (confidence {event.confidence})" if event.confidence is not None else ""
+                self.verification_lbl.setText(f"✓ CTDB: {event.sectors_fixed} Sectors Fixed (Bit-Perfect)")
+                self.verification_lbl.setStyleSheet(VERIFICATION_BADGE_ACCURATE)
+                self.verification_lbl.setToolTip(
+                    f"Automatically repaired {event.sectors_fixed} damaged sector(s) "
+                    f"({event.samples_fixed} stereo samples) on track(s) {tracks_str} via CTDB{conf_str}."
+                )
+                self.verification_lbl.setVisible(True)
+            elif event.verified:
+                conf_str = f" (confidence {event.confidence})" if event.confidence is not None else ""
+                self.verification_lbl.setText("✓ CTDB: Verified (Bit-Perfect)")
+                self.verification_lbl.setStyleSheet(VERIFICATION_BADGE_ACCURATE)
+                self.verification_lbl.setToolTip(
+                    f"Audio verified bit-perfect against CUETools Database{conf_str}."
+                )
+                self.verification_lbl.setVisible(True)
+            elif event.message:
+                self.phase_detail_lbl.setText(f"[CTDB] {event.message}")
         elif isinstance(event, AccurateRipSummaryEvent):
             if event.is_accurate:
                 self.track_table.mark_all_accurip()
@@ -2948,7 +3080,10 @@ class DrivePanel(QWidget):
             self.opus_progress_bar.setValue(self.opus_progress_bar.maximum() or 100)
             self._set_pipeline_step("COMMITTED")
             lbl_txt = self.verification_lbl.text()
-            if "Verified" in lbl_txt:
+            if "CTDB:" in lbl_txt:
+                self.rip_progress_bar.setFormat(lbl_txt.lstrip("✓ ").strip())
+                self.status_changed.emit(self.device_path or "", "CTDB Fixed" if "Fixed" in lbl_txt else "Verified")
+            elif "Verified" in lbl_txt:
                 if "100%" in lbl_txt or "All tracks" in lbl_txt:
                     self.rip_progress_bar.setFormat("AccurateRip Verified (100%)")
                     self.status_changed.emit(self.device_path or "", "Verified")
@@ -3085,10 +3220,7 @@ class DrivePanel(QWidget):
             return prompt_calibration_start_dialog(self, payload)
         if prompt_type == "prompt_calibration_retry":
             dev, err_reason = payload if isinstance(payload, tuple) and len(payload) == 2 else (payload, None)
-            try:
-                return prompt_calibration_retry_dialog(self, dev, error_reason=err_reason)
-            except TypeError:
-                return prompt_calibration_retry_dialog(self, dev)
+            return prompt_calibration_retry_dialog(self, dev, error_reason=err_reason)
         if prompt_type == "prompt_extraction_error":
             dev = payload[0]
             avail = payload[1]
@@ -3103,29 +3235,15 @@ class DrivePanel(QWidget):
             }
             if stalled_tr is not None:
                 kwargs["stalled_track"] = stalled_tr
-            try:
-                return prompt_extraction_error_dialog(self, dev, avail, **kwargs)
-            except TypeError:
-                kwargs.pop("stalled_track", None)
-                try:
-                    return prompt_extraction_error_dialog(self, dev, avail, **kwargs)
-                except TypeError:
-                    kwargs.pop("is_hardware_stall", None)
-                    try:
-                        return prompt_extraction_error_dialog(self, dev, avail, **kwargs)
-                    except TypeError:
-                        return prompt_extraction_error_dialog(self, dev, avail)
+            return prompt_extraction_error_dialog(self, dev, avail, **kwargs)
         if prompt_type == "prompt_conflict_resolution":
             flac_dir = payload[0] if len(payload) > 0 else None
             opus_dir = payload[1] if len(payload) > 1 else None
             warn = payload[2] if len(payload) > 2 else None
             suggested_suffix = payload[3] if len(payload) > 3 else None
-            try:
-                return prompt_conflict_resolution_dialog(
-                    self, flac_dir, opus_dir, warn, suggested_suffix=suggested_suffix
-                )
-            except TypeError:
-                return prompt_conflict_resolution_dialog(self, flac_dir, opus_dir, warn)
+            return prompt_conflict_resolution_dialog(
+                self, flac_dir, opus_dir, warn, suggested_suffix=suggested_suffix
+            )
         if prompt_type == "wait_for_user_reload":
             dev, msg = payload if isinstance(payload, tuple) and len(payload) == 2 else (self.device_path or "", str(payload))
             return prompt_wait_for_reload_dialog(self, dev, msg)

@@ -983,3 +983,239 @@ def test_resume_publication_from_cache_applies_manifest_metadata_normalization(
     assert disk_tags["TOTALDISCS"] == "2"
     assert "MUSICBRAINZ_ALBUMID" not in disk_tags
     assert "LABELID" not in disk_tags
+
+
+def test_resume_publication_with_zero_expected_count_infers_cue_and_publishes_partial(
+    sample_manifest, temp_env, monkeypatch
+) -> None:
+    """Verifies an interrupted rip with expected_count=0 infers count from CUE and publishes (Partial)."""
+    import shutil
+
+    store = ManifestStore()
+    cache_disc = sample_manifest.paths.whipper_stage / "disc"
+    cache_disc.mkdir(parents=True, exist_ok=True)
+    (cache_disc / "01.flac").write_bytes(b"FLAC_DATA_1")
+    (cache_disc / "02.flac").write_bytes(b"FLAC_DATA_2")
+
+    cue_lines = ['PERFORMER "Pink Floyd"', 'TITLE "The Wall"']
+    for i in range(1, 6):
+        cue_lines.extend([f"  TRACK {i:02d} AUDIO", f'    TITLE "Track {i:02d}"', "    INDEX 01 00:00:00"])
+    (cache_disc / "album.cue").write_text("\n".join(cue_lines) + "\n", encoding="utf-8")
+
+    sample_manifest.tracks.expected_count = 0
+    sample_manifest.tracks.missing_tracks = []
+    sample_manifest.paths.final_flac_dir = None
+    sample_manifest.paths.final_opus_dir = None
+    if sample_manifest.paths.candidate_stage.exists():
+        shutil.rmtree(sample_manifest.paths.candidate_stage)
+    store.save(sample_manifest, force=True)
+
+    vrc_calls = []
+    notified = []
+    monkeypatch.setattr("whipit.recovery.flac_audio_sha256", lambda path: "mock_hash")
+    monkeypatch.setattr(
+        "whipit.recovery.verify_release_candidate",
+        lambda *a, **kw: (vrc_calls.append(kw), (True, []))[1],
+    )
+    monkeypatch.setattr("whipit.recovery.transcode_flacs_to_opus", lambda *a, **kw: True)
+    monkeypatch.setattr("whipit.recovery.apply_replaygain", lambda d, ext: True)
+    monkeypatch.setattr("whipit.recovery.verify_flac_integrity", lambda files: True)
+    monkeypatch.setattr("whipit.recovery.notify_rip_success", lambda **kw: notified.append(kw))
+
+    coordinator = RecoveryCoordinator(store)
+    ok, _ = coordinator.resume_publication(sample_manifest.job_id)
+
+    assert ok is True
+    assert vrc_calls[0]["allow_partial"] is True
+    assert vrc_calls[0]["total_tracks"] == 5
+    assert notified[0]["is_partial"] is True
+
+    reloaded = store.load(sample_manifest.job_id)
+    assert reloaded.transaction.committed is True
+    assert reloaded.tracks.expected_count == 5
+    assert reloaded.tracks.missing_tracks == [3, 4, 5]
+    assert reloaded.paths.final_flac_dir is not None
+    assert "(Partial)" in reloaded.paths.final_flac_dir.name
+    assert (reloaded.paths.final_flac_dir / "01.flac").exists()
+    assert (reloaded.paths.final_flac_dir / "02.flac").exists()
+
+
+def test_resume_publication_with_zero_expected_count_no_sidecars_defaults_to_partial(
+    sample_manifest, temp_env, monkeypatch
+) -> None:
+    """Verifies an interrupted rip with expected_count=0 and no sidecars defaults safely to (Partial)."""
+    import shutil
+
+    store = ManifestStore()
+    cache_disc = sample_manifest.paths.whipper_stage / "disc"
+    cache_disc.mkdir(parents=True, exist_ok=True)
+    (cache_disc / "01.flac").write_bytes(b"FLAC_DATA_1")
+
+    sample_manifest.tracks.expected_count = 0
+    sample_manifest.tracks.missing_tracks = []
+    sample_manifest.metadata.musicbrainz_lookup_url = None
+    sample_manifest.paths.final_flac_dir = None
+    sample_manifest.paths.final_opus_dir = None
+    if sample_manifest.paths.candidate_stage.exists():
+        shutil.rmtree(sample_manifest.paths.candidate_stage)
+    store.save(sample_manifest, force=True)
+
+    notified = []
+    monkeypatch.setattr("whipit.recovery.flac_audio_sha256", lambda path: "mock_hash")
+    monkeypatch.setattr("whipit.recovery.verify_release_candidate", lambda *a, **kw: (True, []))
+    monkeypatch.setattr("whipit.recovery.transcode_flacs_to_opus", lambda *a, **kw: True)
+    monkeypatch.setattr("whipit.recovery.apply_replaygain", lambda d, ext: True)
+    monkeypatch.setattr("whipit.recovery.verify_flac_integrity", lambda files: True)
+    monkeypatch.setattr("whipit.recovery.notify_rip_success", lambda **kw: notified.append(kw))
+
+    coordinator = RecoveryCoordinator(store)
+    ok, _ = coordinator.resume_publication(sample_manifest.job_id)
+
+    assert ok is True
+    assert notified[0]["is_partial"] is True
+    reloaded = store.load(sample_manifest.job_id)
+    assert reloaded.paths.final_flac_dir is not None
+    assert "(Partial)" in reloaded.paths.final_flac_dir.name
+
+
+def test_resume_publication_with_zero_expected_count_complete_cue_publishes_non_partial(
+    sample_manifest, temp_env, monkeypatch
+) -> None:
+    """Verifies a complete crashed rip with expected_count=0 matching CUE publishes without (Partial)."""
+    import shutil
+
+    store = ManifestStore()
+    cache_disc = sample_manifest.paths.whipper_stage / "disc"
+    cache_disc.mkdir(parents=True, exist_ok=True)
+    cue_lines = ['PERFORMER "Pink Floyd"', 'TITLE "The Wall"']
+    for i in range(1, 6):
+        (cache_disc / f"{i:02d}.flac").write_bytes(f"FLAC_DATA_{i}".encode("ascii"))
+        cue_lines.extend([f"  TRACK {i:02d} AUDIO", f'    TITLE "Track {i:02d}"', "    INDEX 01 00:00:00"])
+    (cache_disc / "album.cue").write_text("\n".join(cue_lines) + "\n", encoding="utf-8")
+
+    sample_manifest.tracks.expected_count = 0
+    sample_manifest.tracks.missing_tracks = []
+    sample_manifest.paths.final_flac_dir = None
+    sample_manifest.paths.final_opus_dir = None
+    if sample_manifest.paths.candidate_stage.exists():
+        shutil.rmtree(sample_manifest.paths.candidate_stage)
+    store.save(sample_manifest, force=True)
+
+    vrc_calls = []
+    notified = []
+    monkeypatch.setattr("whipit.recovery.flac_audio_sha256", lambda path: "mock_hash")
+    monkeypatch.setattr(
+        "whipit.recovery.verify_release_candidate",
+        lambda *a, **kw: (vrc_calls.append(kw), (True, []))[1],
+    )
+    monkeypatch.setattr("whipit.recovery.transcode_flacs_to_opus", lambda *a, **kw: True)
+    monkeypatch.setattr("whipit.recovery.apply_replaygain", lambda d, ext: True)
+    monkeypatch.setattr("whipit.recovery.verify_flac_integrity", lambda files: True)
+    monkeypatch.setattr("whipit.recovery.notify_rip_success", lambda **kw: notified.append(kw))
+
+    coordinator = RecoveryCoordinator(store)
+    ok, _ = coordinator.resume_publication(sample_manifest.job_id)
+
+    assert ok is True
+    assert vrc_calls[0]["allow_partial"] is False
+    assert vrc_calls[0]["total_tracks"] == 5
+    assert notified[0]["is_partial"] is False
+
+    reloaded = store.load(sample_manifest.job_id)
+    assert reloaded.tracks.expected_count == 5
+    assert reloaded.tracks.missing_tracks == []
+    assert reloaded.paths.final_flac_dir is not None
+    assert "(Partial)" not in reloaded.paths.final_flac_dir.name
+
+
+def test_resume_publication_ignores_disctotal_and_partial_log_filename_count(
+    sample_manifest, temp_env, monkeypatch
+) -> None:
+    """Verifies DISCTOTAL and partial Whipper log Filename counts never mask an incomplete rip."""
+    import shutil
+
+    store = ManifestStore()
+    cache_disc = sample_manifest.paths.whipper_stage / "disc"
+    cache_disc.mkdir(parents=True, exist_ok=True)
+    (cache_disc / "01.flac").write_bytes(b"FLAC_1")
+    (cache_disc / "02.flac").write_bytes(b"FLAC_2")
+    (cache_disc / "partial.log").write_text(
+        "Filename: 01.flac\nStatus: Copy OK\nFilename: 02.flac\nStatus: Copy OK\n",
+        encoding="utf-8",
+    )
+    (sample_manifest.paths.whipper_stage / "whipper_exec.log").write_text(
+        "INFO:whipper.command.cd:ripping track 2 of 10 (try 1): 02.flac\nReading track 2 of 10: 50 %\n",
+        encoding="utf-8",
+    )
+
+    sample_manifest.tracks.expected_count = 0
+    sample_manifest.tracks.missing_tracks = []
+    sample_manifest.paths.final_flac_dir = None
+    sample_manifest.paths.final_opus_dir = None
+    if sample_manifest.paths.candidate_stage.exists():
+        shutil.rmtree(sample_manifest.paths.candidate_stage)
+    store.save(sample_manifest, force=True)
+
+    tag_map = {
+        "01.flac": {"TRACKNUMBER": "1", "DISCTOTAL": "2", "ALBUMARTIST": "Pink Floyd", "ALBUM": "The Wall"},
+        "02.flac": {"TRACKNUMBER": "2", "DISCTOTAL": "2", "ALBUMARTIST": "Pink Floyd", "ALBUM": "The Wall"},
+    }
+
+    def _read_tag(path: Path, tag: str):
+        for k, v in tag_map.items():
+            if path.name.startswith(k[:2]):
+                return v.get(tag.upper())
+        return None
+
+    monkeypatch.setattr("whipit.recovery.read_flac_tag", _read_tag)
+    monkeypatch.setattr("whipit.workflow.read_flac_tag", _read_tag)
+    monkeypatch.setattr("whipit.workflow.write_flac_tags", lambda f, tags: True)
+    monkeypatch.setattr("whipit.workflow.remove_flac_tags", lambda f, keys: True)
+    monkeypatch.setattr("whipit.recovery.flac_audio_sha256", lambda path: "mock_hash")
+    monkeypatch.setattr("whipit.recovery.verify_release_candidate", lambda *a, **kw: (True, []))
+    monkeypatch.setattr("whipit.recovery.transcode_flacs_to_opus", lambda *a, **kw: True)
+    monkeypatch.setattr("whipit.recovery.apply_replaygain", lambda d, ext: True)
+    monkeypatch.setattr("whipit.recovery.verify_flac_integrity", lambda files: True)
+    monkeypatch.setattr("whipit.recovery.notify_rip_success", lambda **kw: None)
+
+    coordinator = RecoveryCoordinator(store)
+    ok, _ = coordinator.resume_publication(sample_manifest.job_id)
+
+    assert ok is True
+    reloaded = store.load(sample_manifest.job_id)
+    assert reloaded.tracks.expected_count == 10
+    assert reloaded.tracks.missing_tracks == list(range(3, 11))
+    assert reloaded.paths.final_flac_dir is not None
+    assert "(Partial)" in reloaded.paths.final_flac_dir.name
+
+
+def test_coordinator_seeds_expected_count_from_lookup_url_not_sparse_titles(temp_env) -> None:
+    """Verifies RipWorkflowCoordinator seeds TOC/expected_count from lookup URL but ignores sparse titles."""
+    from whipit.workflow import RipWorkflowCoordinator
+
+    coord_sparse = RipWorkflowCoordinator(
+        device="/dev/sr0",
+        initial_metadata=AlbumMetadata(
+            artist="Artist",
+            album="Album",
+            custom_track_titles={1: "Intro", 2: "Outro"},
+        ),
+    )
+    try:
+        assert coord_sparse.manifest.tracks.expected_count == 0
+    finally:
+        coord_sparse.cleanup_aborted_session()
+
+    coord_toc = RipWorkflowCoordinator(
+        device="/dev/sr0",
+        initial_metadata=AlbumMetadata(
+            artist="Artist",
+            album="Album",
+            musicbrainz_lookup_url="https://musicbrainz.org/cdtoc/attach?id=abc&tracks=3&toc=1+3+45150+150+15150+30150",
+        ),
+    )
+    try:
+        assert coord_toc.manifest.tracks.expected_count == 3
+        assert coord_toc.manifest.tracks.toc is not None
+    finally:
+        coord_toc.cleanup_aborted_session()

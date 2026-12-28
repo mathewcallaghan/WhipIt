@@ -17,7 +17,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Collection, List, Optional
+from typing import Callable, Collection, List, Optional, Tuple
 
 from whipit.audio.metadata import _MBID_RE
 from whipit.config import release_drive_locks
@@ -134,6 +134,19 @@ class ChecksumMatchEvent(WhipperEvent):
     crc: str = ""
     rip_quality: Optional[float] = None
     peak_level: Optional[float] = None
+
+
+@dataclass
+class CTDBRepairEvent(WhipperEvent):
+    checked: bool = False
+    verified: bool = False
+    repaired: bool = False
+    sectors_fixed: int = 0
+    samples_fixed: int = 0
+    repaired_tracks: Tuple[int, ...] = ()
+    repaired_positions: Tuple[Tuple[int, float], ...] = ()
+    confidence: Optional[int] = None
+    message: str = ""
 
 
 class WhipperStreamParser:

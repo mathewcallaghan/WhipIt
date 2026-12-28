@@ -6,6 +6,7 @@ import html
 import logging
 import re
 import shutil
+from collections import deque
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -663,9 +664,12 @@ def prompt_extraction_error_dialog(
     drive_combo.setEnabled(False)
     rb_switch.toggled.connect(lambda chk: drive_combo.setEnabled(chk and bool(other_drives)))
 
-    rb_keep = QRadioButton(f"Skip Track {tr_num} & Rescue Remaining Tracks")
-    rb_keep.setToolTip("Skips the unreadable track and extracts all remaining readable music from the disc.")
-    rb_raw = QRadioButton("Fast Sequential Rescue (No Error Verification)")
+    rb_keep = QRadioButton(f"Skip Track {tr_num} & Continue (Skip Bad Tracks)")
+    rb_keep.setToolTip(
+        "Keeps two-pass secure verification enabled, skipping the unreadable track\n"
+        "and continuing extraction of all remaining readable tracks."
+    )
+    rb_raw = QRadioButton("Raw Rescue (Single-Pass, No Error Verification)")
     if not shutil.which("cdrdao"):
         rb_raw.setEnabled(False)
         rb_raw.setToolTip("Unavailable because the raw disc-reading component is not installed on this system.")
@@ -1015,7 +1019,7 @@ class EditMetadataDialog(QDialog):
         hdr_text_box = QVBoxLayout()
         title_lbl = QLabel("<h3 style='margin:0; color:#ECECF1;'>🏷️ Edit Album &amp; Track Metadata</h3>")
         title_lbl.setTextFormat(Qt.TextFormat.RichText)
-        sub_lbl = QLabel("Customize metadata tags written to FLAC archival masters and Opus portable files.")
+        sub_lbl = QLabel("Customise metadata tags written to FLAC archival masters and Opus portable files.")
         sub_lbl.setWordWrap(True)
         sub_lbl.setStyleSheet(STYLE_SUBTITLE_MUTED)
         hdr_text_box.addWidget(title_lbl)
@@ -1582,6 +1586,14 @@ class PreferencesDialog(QDialog):
         self.eject_chk.setChecked(self.prefs.auto_eject)
         hw_layout.addWidget(self.eject_chk)
 
+        self.ctdb_chk = QCheckBox("Auto-repair AccurateRip mismatches via CUETools Database (CTDB)")
+        self.ctdb_chk.setToolTip(
+            "Automatically downloads CTDB parity when AccurateRip finds mismatches and repairs\n"
+            "damaged sectors only when post-repair audio matches CTDB checksums bit-for-bit."
+        )
+        self.ctdb_chk.setChecked(getattr(self.prefs, "enable_ctdb_repair", True))
+        hw_layout.addWidget(self.ctdb_chk)
+
         self.debug_chk = QCheckBox("Enable Verbose Debug Logging (Writes temporary debug.log)")
         self.debug_chk.setToolTip(
             "Writes detailed diagnostic trace logs for multi-drive state changes and metadata\n"
@@ -1650,6 +1662,7 @@ class PreferencesDialog(QDialog):
                 offset_override=offset_override,
                 auto_eject=self.eject_chk.isChecked(),
                 debug_mode=self.debug_chk.isChecked(),
+                enable_ctdb_repair=self.ctdb_chk.isChecked(),
             )
         except Exception as exc:
             QMessageBox.warning(self, "Validation Error", f"Invalid preference values: {exc}")
@@ -2043,10 +2056,21 @@ class DebugLogWindow(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(6)
 
+        self._all_lines: deque[str] = deque(maxlen=3000)
+
         toolbar = QHBoxLayout()
         self.autoscroll_chk = QCheckBox("Auto-scroll")
         self.autoscroll_chk.setChecked(True)
         toolbar.addWidget(self.autoscroll_chk)
+
+        toolbar.addSpacing(8)
+        toolbar.addWidget(QLabel("Filter:"))
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("e.g. [CTDB]")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.setMaximumWidth(220)
+        self.filter_edit.textChanged.connect(self._apply_filter)
+        toolbar.addWidget(self.filter_edit)
         toolbar.addStretch(1)
 
         copy_btn = QPushButton("📋 Copy Log")
@@ -2079,14 +2103,45 @@ class DebugLogWindow(QMainWindow):
         layout.addWidget(self.text_edit, stretch=1)
         self.setCentralWidget(central)
 
+    def _line_matches_filter(self, line: str) -> bool:
+        flt = self.filter_edit.text().strip().lower()
+        return not flt or flt in line.lower()
+
+    def _apply_filter(self) -> None:
+        filtered = [ln for ln in self._all_lines if self._line_matches_filter(ln)]
+        self.text_edit.setPlainText("".join(filtered))
+        sb = self.text_edit.verticalScrollBar()
+        if sb is not None and self.autoscroll_chk.isChecked():
+            sb.setValue(sb.maximum())
+
+    def set_filter(self, text: str) -> None:
+        self.filter_edit.setText(text)
+
+    def seed_lines(self, lines: List[str]) -> None:
+        existing = {ln.strip() for ln in self._all_lines}
+        added = False
+        for raw in lines:
+            normalized = raw if raw.endswith("\n") else f"{raw}\n"
+            if normalized.strip() and normalized.strip() not in existing:
+                self._all_lines.append(normalized)
+                existing.add(normalized.strip())
+                added = True
+        if added:
+            self._apply_filter()
+
     def append_log_line(self, line: str) -> None:
+        normalized = line if line.endswith("\n") else f"{line}\n"
+        self._all_lines.append(normalized)
+        if not self._line_matches_filter(normalized):
+            return
+
         sb = self.text_edit.verticalScrollBar()
         at_bottom = sb is None or sb.value() >= max(0, sb.maximum() - 4)
         should_scroll = bool(self.autoscroll_chk.isChecked() and at_bottom)
 
         cursor = self.text_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(line if line.endswith("\n") else f"{line}\n")
+        cursor.insertText(normalized)
         if should_scroll and sb is not None:
             sb.setValue(sb.maximum())
 
@@ -2096,6 +2151,7 @@ class DebugLogWindow(QMainWindow):
             cb.setText(self.text_edit.toPlainText())
 
     def _clear_log(self) -> None:
+        self._all_lines.clear()
         self.text_edit.clear()
 
     def load_initial_tail(self) -> None:
@@ -2105,9 +2161,9 @@ class DebugLogWindow(QMainWindow):
         try:
             text, size, _ = DiagnosticDialog.load_debug_log_tail(log_path, max_bytes=200_000)
             if size > 0:
-                self.text_edit.setPlainText(text)
-                sb = self.text_edit.verticalScrollBar()
-                if sb is not None:
-                    sb.setValue(sb.maximum())
+                self._all_lines.clear()
+                for ln in text.splitlines(keepends=True):
+                    self._all_lines.append(ln if ln.endswith("\n") else f"{ln}\n")
+                self._apply_filter()
         except OSError:
             pass

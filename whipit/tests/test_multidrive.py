@@ -107,10 +107,12 @@ def test_multi_disc_set_detection(monkeypatch):
         panel0.session.artist = "Pink Floyd"
         panel0.session.title = "The Wall"
         panel0.session.disc_number = 1
+        panel0.session.is_disc_loaded = True
 
         panel1.session.artist = "Pink Floyd"
         panel1.session.title = "The Wall"
         panel1.session.disc_number = 2
+        panel1.session.is_disc_loaded = True
 
         detected_set = win._detect_multi_disc_sets()
         assert detected_set is not None
@@ -264,11 +266,13 @@ def test_multi_disc_cover_art_auto_inheritance_across_drives(monkeypatch, tmp_pa
         panel0.session.artist = "Pink Floyd"
         panel0.session.title = "The Wall"
         panel0.session.disc_number = 1
+        panel0.session.is_disc_loaded = True
         panel0.session.set_downloaded_art(art_file)
 
         panel1.session.artist = "Pink Floyd"
         panel1.session.title = "The Wall"
         panel1.session.disc_number = 2
+        panel1.session.is_disc_loaded = True
         panel1.session.clear_art()
 
         win._update_batch_bar()
@@ -306,11 +310,13 @@ def test_multi_disc_cover_art_user_override_protected(monkeypatch, tmp_path):
         panel0.session.artist = "Pink Floyd"
         panel0.session.title = "The Wall"
         panel0.session.disc_number = 1
+        panel0.session.is_disc_loaded = True
         panel0.session.set_downloaded_art(art_disc1)
 
         panel1.session.artist = "Pink Floyd"
         panel1.session.title = "The Wall"
         panel1.session.disc_number = 2
+        panel1.session.is_disc_loaded = True
         panel1.session.set_user_art(art_disc2)  # User explicitly overrode artwork on Disc 2
 
         win._update_batch_bar()
@@ -556,5 +562,70 @@ def test_switch_drive_end_to_end_signal_chain_and_second_switch(monkeypatch):
     finally:
         panel0.worker = None
         panel1.worker = None
+        win.close()
+        win.deleteLater()
+
+
+def test_drive_switch_eject_clears_stale_session_and_prevents_multi_disc_leak(monkeypatch):
+    """Verifies hardware eject resets stale metadata and prevents moved discs from becoming Disc 2."""
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.config import CDS_NO_DISC, CDS_NO_INFO, CDS_TRAY_OPEN
+    from whipit.models import TrackInfo
+    from whipit.ui.gui.main_window import MainWindow
+
+    _ = QApplication.instance() or QApplication([])
+
+    mock_drives = [("/dev/sr0", "DRIVE_A"), ("/dev/sr1", "DRIVE_B")]
+    monkeypatch.setattr("whipit.ui.gui.main_window.get_drives_with_hardware_ids", lambda: mock_drives)
+
+    win = MainWindow()
+    try:
+        p0 = win.drive_panels["/dev/sr0"]
+        p1 = win.drive_panels["/dev/sr1"]
+
+        p0.session.artist = "Pink Floyd"
+        p0.session.title = "The Wall"
+        p0.session.mbid = "11111111-2222-3333-4444-555555555555"
+        p0.session.tracks = [TrackInfo(number=1, title="In the Flesh?", duration="03:18")]
+        p0.session.is_disc_loaded = True
+        p0._disc_was_ejected = False
+
+        # Hardware tray-open eject clears stale metadata and tracks
+        p0.handle_drive_status(CDS_TRAY_OPEN, CDS_NO_INFO)
+        assert p0.session.is_disc_loaded is False
+        assert p0.session.artist == "Unknown Artist"
+        assert p0.session.title == "Unknown Album"
+        assert p0.session.mbid is None
+        assert p0.session.tracks == []
+
+        # Disc moved to Drive 1 must not be treated as Disc 2 of 2
+        p1.session.artist = "Pink Floyd"
+        p1.session.title = "The Wall"
+        p1.session.is_disc_loaded = True
+
+        win._sync_multi_disc_release_overrides()
+        assert p1.session.disc_number is None
+        assert p1.session.total_discs is None
+        assert win._detect_multi_disc_sets() is None
+
+        # Closed empty tray (CDS_NO_DISC) also clears stale metadata
+        p1._disc_was_ejected = False
+        p1.handle_drive_status(CDS_NO_DISC, CDS_NO_INFO)
+        assert p1.session.artist == "Unknown Artist"
+        assert p1.session.title == "Unknown Album"
+
+        # Post-rip COMMITTED state must preserve displayed metadata on auto-eject
+        p0.session.artist = "Radiohead"
+        p0.session.title = "OK Computer"
+        p0.verification_lbl.setText("✓ AccurateRip: Verified (All tracks matched)")
+        p0._current_step_key = "COMMITTED"
+        p0._disc_was_ejected = False
+        p0.handle_drive_status(CDS_TRAY_OPEN, CDS_NO_INFO)
+        assert p0.session.artist == "Radiohead"
+        assert p0.session.title == "OK Computer"
+        assert "AccurateRip: Verified" in p0.verification_lbl.text()
+    finally:
         win.close()
         win.deleteLater()

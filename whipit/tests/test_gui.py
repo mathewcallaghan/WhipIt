@@ -587,12 +587,14 @@ def test_mainwindow_multidisc_auto_assigns_standalone_disc_numbers(qapp, temp_en
         p0.session.disc_number = None
         p0.session.total_discs = 1
         p0.session.mbid = "11111111-1111-1111-1111-111111111111"
+        p0.session.is_disc_loaded = True
 
         p1.session.artist = "Gloria Estefan"
         p1.session.title = "Into the Light"
         p1.session.disc_number = 2
         p1.session.total_discs = 2
         p1.session.mbid = "22222222-2222-2222-2222-222222222222"
+        p1.session.is_disc_loaded = True
 
         win._update_batch_bar()
 

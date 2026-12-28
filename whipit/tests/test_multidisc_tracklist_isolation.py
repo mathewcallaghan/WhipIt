@@ -833,11 +833,13 @@ def test_mainwindow_multidisc_sync_canonicalizes_titles_reattaches_and_handles_a
         p0.session.title = "The Wall"
         p0.session.disc_number = 1
         p0.session.mbid = "11111111-1111-1111-1111-111111111111"
+        p0.session.is_disc_loaded = True
 
         p1.session.artist = "pink floyd"
         p1.session.title = "the wall (Disc 2)"
         p1.session.disc_number = None
         p1.session.mbid = "22222222-2222-2222-2222-222222222222"
+        p1.session.is_disc_loaded = True
 
         w._update_batch_bar()
         assert p1.session.artist == "Pink Floyd"

@@ -19,7 +19,7 @@ import whipit.validation.flac as val_flac
 import whipit.validation.tracks as val_tracks
 from whipit.audio.metadata import _MBID_RE, clean_album_title, fetch_discogs_url_from_mbid, split_disc_suffix
 from whipit.config import format_time_span
-from whipit.models import AlbumMetadata, RipExecutionResult
+from whipit.models import AlbumMetadata, DiscTOCInfo, RipExecutionResult
 from whipit.naming import format_album_stem, sanitise_string, truncate_to_bytes
 from whipit.ripping.engine import RippingEngine
 from whipit.ripping.identify import _MB_REL_RE
@@ -91,6 +91,7 @@ class ExtractionService:
     def __init__(self, engine_factory: Any = RippingEngine) -> None:
         self.engine: Optional[RippingEngine] = None
         self._engine_factory = engine_factory
+        self._last_inspected_toc: Optional[Tuple[str, DiscTOCInfo]] = None
 
     def resolve_release_identification(
         self,
@@ -106,6 +107,9 @@ class ExtractionService:
 
         ui.on_log(LogLevel.INFO, "Checking MusicBrainz for matching pressings...")
         insp = ri_identify.inspect_disc(device_path, cancel_event=cancel_event)
+        insp_toc = getattr(insp, "toc", None)
+        if insp_toc is not None:
+            self._last_inspected_toc = (device_path, insp_toc)
         chosen_id: Optional[str] = release_id
         if insp.matching_releases and len(insp.matching_releases) > 1:
             chosen_mbid = ui.prompt_select_release(insp.matching_releases)
@@ -193,6 +197,7 @@ class ExtractionService:
         ui: UserInteractionPort,
         cancel_event: threading.Event,
         max_retries: int = 10,
+        raw_rescue: bool = False,
     ) -> RipExecutionResult:
         wf = _wf()
         cls_engine = getattr(wf, "RippingEngine", self._engine_factory)
@@ -212,7 +217,11 @@ class ExtractionService:
         )
         self.engine = engine
 
-        rip_result = engine.run_extraction(keep_going=keep_going, unknown_disc=unknown_disc)
+        rip_result = engine.run_extraction(
+            keep_going=keep_going,
+            unknown_disc=unknown_disc,
+            raw_rescue=raw_rescue,
+        )
 
         exec_log = whipper_stage / "whipper_exec.log"
         if exec_log.exists() and full_log_path:
@@ -280,6 +289,11 @@ class ExtractionService:
         fn_find_log = getattr(wf, "find_whipper_log", ri_reports.find_whipper_log)
         fn_parse_cue = getattr(wf, "parse_cue_expected_tracks", ri_reports.parse_cue_expected_tracks)
         fn_parse_rep = getattr(wf, "parse_whipper_report", ri_reports.parse_whipper_report)
+        fn_parse_track_ar = getattr(
+            wf,
+            "parse_whipper_track_statuses",
+            ri_reports.parse_whipper_track_statuses,
+        )
         fn_flac_dur = getattr(wf, "get_flac_duration_seconds", val_flac.get_flac_duration_seconds)
         fn_val_seq = getattr(wf, "validate_track_sequence", val_tracks.validate_track_sequence)
 
@@ -297,6 +311,8 @@ class ExtractionService:
 
         cue_path = fn_find_cue(whipper_stage)
         log_path = fn_find_log(whipper_stage)
+        cue_synthesized = cue_path is None
+        log_synthesized = log_path is None
 
         if not cue_path or not log_path:
             ui.on_log(LogLevel.WARN, "Missing CUE/log from partial rip; synthesizing metadata...")
@@ -326,16 +342,70 @@ class ExtractionService:
                 log_lines.append("Status: Not verified")
             log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
-        expected_tracks = fn_parse_cue(cue_path)
+        extracted_numbers = set()
+        tag_expected_total = 0
+        for f in flac_files:
+            raw_tn = fn_read_tag(f, "TRACKNUMBER")
+            parsed_num = _ascii_int(raw_tn)
+            if parsed_num is not None:
+                extracted_numbers.add(parsed_num)
+            if tag_expected_total == 0:
+                raw_tot = fn_read_tag(f, "TOTALTRACKS") or fn_read_tag(f, "TRACKTOTAL")
+                tot = _ascii_int(raw_tot)
+                if tot:
+                    tag_expected_total = tot
+                elif raw_tn and "/" in raw_tn:
+                    tot_slash = _ascii_int(raw_tn.split("/", 1)[1])
+                    if tot_slash:
+                        tag_expected_total = tot_slash
+
+        early_lookup_url = current_metadata.musicbrainz_lookup_url
+        if not early_lookup_url and exec_log.exists():
+            m_look_early = re.search(
+                r"MusicBrainz lookup URL\s*[:\s]\s*(https?://musicbrainz\.org/cdtoc/attach\S+)",
+                exec_log.read_text(errors="ignore"),
+            )
+            if m_look_early:
+                early_lookup_url = m_look_early.group(1).strip()
+
+        early_url_toc = ri_reports.parse_toc_from_mb_lookup_url(early_lookup_url)
+        early_log_toc = (
+            ri_reports.parse_toc_from_whipper_log(log_path)
+            if not log_synthesized and log_path
+            else None
+        )
+        early_toc_files = sorted(content_dir.glob("*.toc")) or sorted(whipper_stage.glob("*.toc"))
+        early_cdrdao_toc = ri_reports.parse_cdrdao_toc_info(early_toc_files[0]) if early_toc_files else None
+        early_cached_toc = (
+            self._last_inspected_toc[1]
+            if self._last_inspected_toc and self._last_inspected_toc[0] == (rip_result.device_path or device_path)
+            else None
+        )
+        early_toc = ri_reports.merge_toc_info(
+            ri_reports.merge_toc_info(early_url_toc, early_log_toc),
+            ri_reports.merge_toc_info(early_cdrdao_toc, early_cached_toc),
+        )
+
+        expected_tracks = 0 if cue_synthesized else fn_parse_cue(cue_path)
+        if expected_tracks == 0 and early_toc is not None:
+            expected_tracks = early_toc.last_audio_track - early_toc.first_track + 1
+        if expected_tracks == 0 and exec_log.exists():
+            m_tot = re.findall(
+                r"(?:Reading|Copying|Ripping)\s+track\s+\d+\s+of\s+(\d+)",
+                exec_log.read_text(errors="ignore"),
+                re.IGNORECASE,
+            )
+            if m_tot:
+                expected_tracks = max(int(t) for t in m_tot)
+        if expected_tracks == 0 and tag_expected_total > 0:
+            expected_tracks = tag_expected_total
+        expected_tracks = max(expected_tracks, max(extracted_numbers, default=0))
         if expected_tracks == 0:
-            if exec_log.exists():
-                m_tot = re.findall(r"(?:Reading|Copying|Ripping)\s+track\s+\d+\s+of\s+(\d+)", exec_log.read_text(errors="ignore"), re.IGNORECASE)
-                if m_tot:
-                    expected_tracks = max(int(t) for t in m_tot)
-            if expected_tracks == 0:
-                expected_tracks = len(flac_files)
+            expected_tracks = len(flac_files)
 
         health, ar_summary, _, _ = fn_parse_rep(log_path)
+        track_ar_statuses = fn_parse_track_ar(log_path) if log_path else {}
+        mismatched_tracks = sorted(t for t, st in track_ar_statuses.items() if st == "mismatch")
 
         cue_pre = parse_cue_pre_emphasis(cue_path) if cue_path else []
         log_pre = parse_whipper_log_pre_emphasis(log_path) if log_path else []
@@ -378,12 +448,6 @@ class ExtractionService:
 
         seq_ok, errors = fn_val_seq(content_dir, expected_tracks)
 
-        extracted_numbers = set()
-        for f in flac_files:
-            tag = fn_read_tag(f, "TRACKNUMBER")
-            parsed_num = _ascii_int(tag)
-            if parsed_num is not None:
-                extracted_numbers.add(parsed_num)
         missing = [i for i in range(1, expected_tracks + 1) if i not in extracted_numbers]
 
         is_partial = rip_result.partial or not seq_ok or (expected_tracks > len(flac_files)) or bool(missing)
@@ -437,6 +501,8 @@ class ExtractionService:
                 m_look = re.search(r"MusicBrainz lookup URL\s*[:\s]\s*(https?://musicbrainz\.org/cdtoc/attach\S+)", exec_log.read_text(errors="ignore"))
                 if m_look:
                     lookup_url = m_look.group(1).strip()
+            if not lookup_url:
+                lookup_url = current_metadata.musicbrainz_lookup_url
 
             if mb_url:
                 ui.on_log(LogLevel.INFO, f"MusicBrainz Release: {mb_url}")
@@ -504,6 +570,20 @@ class ExtractionService:
                 pre_emphasis_ignored=final_pre_ignored,
             )
 
+        url_toc = ri_reports.parse_toc_from_mb_lookup_url(metadata.musicbrainz_lookup_url)
+        log_toc = ri_reports.parse_toc_from_whipper_log(log_path) if log_path else None
+        toc_files = sorted(content_dir.glob("*.toc")) or sorted(whipper_stage.glob("*.toc"))
+        cdrdao_toc = ri_reports.parse_cdrdao_toc_info(toc_files[0]) if toc_files else None
+        cached_toc = (
+            self._last_inspected_toc[1]
+            if self._last_inspected_toc and self._last_inspected_toc[0] == (rip_result.device_path or device_path)
+            else None
+        )
+        resolved_toc = ri_reports.merge_toc_info(
+            ri_reports.merge_toc_info(url_toc, log_toc),
+            ri_reports.merge_toc_info(cdrdao_toc, cached_toc),
+        )
+
         return RipExecutionResult(
             success=True,
             cancelled=False,
@@ -527,4 +607,6 @@ class ExtractionService:
             raw_tag_artist=tag_artist,
             raw_tag_album=tag_album,
             art_lookup_mbid=art_lookup_mbid,
+            toc=resolved_toc,
+            mismatched_tracks=mismatched_tracks,
         )

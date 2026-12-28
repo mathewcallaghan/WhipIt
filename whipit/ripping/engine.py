@@ -144,6 +144,7 @@ class RippingEngine:
         self,
         keep_going: bool = False,
         unknown_disc: bool = False,
+        raw_rescue: bool = False,
     ) -> ExtractionResult:
         runner = WhipperRunner(
             self.cache_dir,
@@ -234,26 +235,87 @@ class RippingEngine:
                         except OSError:
                             pass
 
-                max_hw = get_drive_max_speed(self.device_path)
-                max_hw_str = f" [Drive Max: {max_hw}x]" if max_hw else ""
-                spd_str = f"capped at {self.speed}x" if self.speed else "maximum drive speed"
-                self.ui.on_log(LogLevel.INFO, f"Starting extraction on {self.device_path}{max_hw_str} ({spd_str})...")
-                if self.release_id:
-                    self.ui.on_log(LogLevel.INFO, f"Locked to MusicBrainz release ID: {self.release_id}")
-                repair_whipper_conf(self.device_path)
-                rip_kwargs: Dict[str, Any] = {}
-                if skip_tracks:
-                    rip_kwargs["skip_tracks"] = set(skip_tracks)
-                rip_res = runner.run_rip(
-                    stage_dir=self.stage_dir,
-                    offset=effective_offset,
-                    release_id=self.release_id,
-                    keep_going=keep_going,
-                    unknown_disc=unknown_disc,
-                    cdr=cdr_enabled,
-                    cancel_event=self.cancel_event,
-                    **rip_kwargs,
-                )
+                if raw_rescue:
+                    self.ui.on_log(
+                        LogLevel.HEADER,
+                        f"Starting fast sequential sector rescue on {self.device_path}...",
+                    )
+                    self.stage_dir.mkdir(parents=True, exist_ok=True)
+                    for item in self.stage_dir.iterdir():
+                        if item.is_dir():
+                            shutil.rmtree(item, ignore_errors=True)
+                        else:
+                            item.unlink(missing_ok=True)
+                    unmount_cdda_device(self.device_path)
+                    raw_extractor = RawSectorExtractor(
+                        device_path=self.device_path,
+                        speed=self.speed,
+                        output_callback=self.ui.on_whipper_output,
+                    )
+                    raw_res = raw_extractor.run_raw_extraction(
+                        stage_dir=self.stage_dir,
+                        cancel_event=self.cancel_event,
+                    )
+                    if raw_res.cancelled or (self.cancel_event and self.cancel_event.is_set()):
+                        runner.cleanup_wrapper()
+                        release_drive_locks(self.device_path)
+                        return ExtractionResult(
+                            False, False, self.device_path, effective_offset, self.speed, cancelled=True
+                        )
+                    if raw_res.success:
+                        self.ui.on_log(
+                            LogLevel.WARN,
+                            "Raw sector recovery completed (unverified; tracks tagged with WARNING).",
+                        )
+                        raw_fallback_used = True
+                        failed = False
+                        break
+                    self.ui.on_log(
+                        LogLevel.ERROR,
+                        raw_res.error_message or "Emergency raw sector fallback failed.",
+                    )
+                    if raw_res.stalled:
+                        stalled_devices.add(self.device_path)
+                        store_whipper_defeats_cache(self.device_path, False)
+                        release_drive_locks(self.device_path)
+                        reset_optical_drive(self.device_path)
+                        time.sleep(1.5)
+                    from whipit.ripping.whipper import WhipperResult
+                    rip_res = WhipperResult(
+                        returncode=1,
+                        stdout="",
+                        stderr="",
+                        log_file=self.stage_dir / "whipper_exec.log",
+                        offset_unconfigured=False,
+                        is_cdr=False,
+                        network_error=False,
+                        metadata_missing=False,
+                        no_cd=False,
+                        stalled=raw_res.stalled,
+                        error_reason=raw_res.error_message or "Raw sector rescue failed.",
+                    )
+                    raw_rescue = False
+                else:
+                    max_hw = get_drive_max_speed(self.device_path)
+                    max_hw_str = f" [Drive Max: {max_hw}x]" if max_hw else ""
+                    spd_str = f"capped at {self.speed}x" if self.speed else "maximum drive speed"
+                    self.ui.on_log(LogLevel.INFO, f"Starting extraction on {self.device_path}{max_hw_str} ({spd_str})...")
+                    if self.release_id:
+                        self.ui.on_log(LogLevel.INFO, f"Locked to MusicBrainz release ID: {self.release_id}")
+                    repair_whipper_conf(self.device_path)
+                    rip_kwargs: Dict[str, Any] = {}
+                    if skip_tracks:
+                        rip_kwargs["skip_tracks"] = set(skip_tracks)
+                    rip_res = runner.run_rip(
+                        stage_dir=self.stage_dir,
+                        offset=effective_offset,
+                        release_id=self.release_id,
+                        keep_going=keep_going,
+                        unknown_disc=unknown_disc,
+                        cdr=cdr_enabled,
+                        cancel_event=self.cancel_event,
+                        **rip_kwargs,
+                    )
 
                 if rip_res.cancelled or (self.cancel_event and self.cancel_event.is_set()):
                     self.ui.on_log(LogLevel.WARN, "Extraction cancelled.")

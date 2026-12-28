@@ -133,6 +133,7 @@ class UserPreferences(BaseModel):
     offset_override: Optional[int] = None
     auto_eject: bool = True
     debug_mode: bool = False
+    enable_ctdb_repair: bool = True
 
     @field_validator("flac_root", "opus_root", mode="after")
     @classmethod

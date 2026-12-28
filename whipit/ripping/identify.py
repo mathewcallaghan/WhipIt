@@ -17,8 +17,9 @@ from typing import Callable, List, Optional
 from whipit.audio.metadata import clean_album_title
 from whipit.config import drive_has_disc
 from whipit.inhibit import unmount_cdda_device
-from whipit.models import ReleaseOption, TrackInfo
+from whipit.models import DiscTOCInfo, ReleaseOption, TrackInfo
 from whipit.ripping.pre_emphasis import detect_pre_emphasis
+from whipit.ripping.reports import merge_toc_info, parse_toc_from_mb_lookup_url
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ class DiscInspectionResult:
     has_pre_emphasis: bool = False
     pre_emphasis_tracks: List[int] = field(default_factory=list)
     pre_emphasis_source: Optional[str] = None
+    toc: Optional[DiscTOCInfo] = None
 
 
 def format_duration(dur_str: Optional[str]) -> Optional[str]:
@@ -560,6 +562,7 @@ def inspect_disc(
     has_pre_emphasis = False
     pre_emphasis_tracks: List[int] = []
     pre_emphasis_source: Optional[str] = None
+    cdrdao_toc: Optional[DiscTOCInfo] = None
     if not (cancel_event and cancel_event.is_set()) and not timed_out and "no cd detected" not in out.lower():
         remaining = timeout - (time.time() - start_time)
         if remaining >= 2.0:
@@ -578,6 +581,9 @@ def inspect_disc(
             has_pre_emphasis = pe_res.has_pre_emphasis
             pre_emphasis_tracks = list(pe_res.tracks)
             pre_emphasis_source = pe_res.source if pe_res.has_pre_emphasis else None
+            cdrdao_toc = getattr(pe_res, "toc", None)
+
+    resolved_toc = merge_toc_info(parse_toc_from_mb_lookup_url(mb_lookup_url), cdrdao_toc)
 
     logger.debug(
         "[%s] inspect_disc result: success=%s disc_id=%s releases=%d tracks=%s artist=%r title=%r mbid=%s disc=%s/%s pre_emphasis=%s",
@@ -617,4 +623,5 @@ def inspect_disc(
         has_pre_emphasis=has_pre_emphasis,
         pre_emphasis_tracks=pre_emphasis_tracks,
         pre_emphasis_source=pre_emphasis_source,
+        toc=resolved_toc,
     )

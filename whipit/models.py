@@ -7,7 +7,7 @@ import os
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -198,6 +198,50 @@ class TrackInfo(BaseModel):
     duration: Optional[str] = None
 
 
+class DiscTOCInfo(BaseModel):
+    first_track: int = 1
+    last_audio_track: int
+    track_offsets: List[int]
+    leadout_offset: int
+    pregap_frames: int = 0
+    has_data_track: bool = False
+    data_track_offset: Optional[int] = None
+
+    @field_validator("first_track", "last_audio_track")
+    @classmethod
+    def _validate_track_bounds(cls, v: int) -> int:
+        if not 1 <= v <= 99:
+            raise ValueError(f"Track number must be between 1 and 99, got {v}")
+        return v
+
+    @field_validator("track_offsets")
+    @classmethod
+    def _validate_offsets(cls, v: List[int]) -> List[int]:
+        if not v:
+            raise ValueError("track_offsets must not be empty")
+        if any(off < 0 for off in v):
+            raise ValueError("track_offsets must be non-negative")
+        if any(a >= b for a, b in zip(v, v[1:])):
+            raise ValueError("track_offsets must be strictly increasing")
+        return v
+
+    @model_validator(mode="after")
+    def _check_toc_consistency(self) -> DiscTOCInfo:
+        expected = self.last_audio_track - self.first_track + 1
+        if len(self.track_offsets) != expected:
+            raise ValueError(
+                f"Expected {expected} offsets for tracks {self.first_track}..{self.last_audio_track}, "
+                f"got {len(self.track_offsets)}"
+            )
+        if self.leadout_offset <= self.track_offsets[-1]:
+            raise ValueError("leadout_offset must exceed last track offset")
+        if self.pregap_frames < 0:
+            raise ValueError("pregap_frames must be non-negative")
+        if self.data_track_offset is not None and self.data_track_offset < 0:
+            raise ValueError("data_track_offset must be non-negative")
+        return self
+
+
 class ReleaseOption(BaseModel):
     mbid: str
     artist: str = "Unknown Artist"
@@ -271,6 +315,8 @@ class RipExecutionResult(ServiceResult):
     raw_tag_artist: str = "Unknown Artist"
     raw_tag_album: str = "Unknown Album"
     art_lookup_mbid: Optional[str] = None
+    toc: Optional[DiscTOCInfo] = None
+    mismatched_tracks: List[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -308,6 +354,8 @@ class TrackValidationInfo(BaseModel):
     extracted_count: int = 0
     sequence_valid: bool = False
     missing_tracks: List[int] = Field(default_factory=list)
+    mismatched_tracks: List[int] = Field(default_factory=list)
+    toc: Optional[DiscTOCInfo] = None
     total_audio_seconds: Optional[float] = None
     rip_elapsed_seconds: Optional[float] = None
     average_speed_x: Optional[float] = None
@@ -319,6 +367,15 @@ class VerificationReport(BaseModel):
     is_accurate: bool = False
     is_unverified: bool = False
     flac_integrity_passed: bool = False
+    ctdb_checked: bool = False
+    ctdb_verified: bool = False
+    ctdb_repaired: bool = False
+    ctdb_sectors_fixed: int = 0
+    ctdb_samples_fixed: int = 0
+    ctdb_repaired_tracks: List[int] = Field(default_factory=list)
+    ctdb_repaired_positions: List[Tuple[int, float]] = Field(default_factory=list)
+    ctdb_confidence: Optional[int] = None
+    ctdb_error_message: Optional[str] = None
 
 
 class PathLayout(BaseModel):

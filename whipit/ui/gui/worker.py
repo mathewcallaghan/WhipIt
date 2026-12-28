@@ -26,6 +26,7 @@ from whipit.config import (
 )
 from whipit.inhibit import MediaDialogInhibitor, suppress_media_dialogs
 from whipit.models import AlbumMetadata, WorkflowResult
+from whipit.net.ctdb import prune_ctdb_cache
 from whipit.recovery import RecoveryCoordinator
 from whipit.ripping.identify import DiscInspectionResult, inspect_disc
 from whipit.state_store import ManifestStore
@@ -58,6 +59,7 @@ class StartupCheckWorker(QThread):
 
             store = ManifestStore()
             store.prune_committed_jobs(max_keep=10, max_age_days=7)
+            prune_ctdb_cache(max_age_days=30)
 
             coordinator = RecoveryCoordinator(store, ui=self.ui)
             cleanup_actions = coordinator.cleanup_orphaned_stages(output_root=self.output_root)
@@ -343,15 +345,12 @@ class IdentifyWorker(QThread):
         logger.debug("IdentifyWorker starting (device=%s)", self.device)
         try:
             release_drive_locks(self.device)
-            try:
-                result = inspect_disc(
-                    self.device,
-                    timeout=120.0,
-                    output_callback=self.line_received.emit,
-                    cancel_event=self._cancel_event,
-                )
-            except TypeError:
-                result = inspect_disc(self.device, timeout=120.0, output_callback=self.line_received.emit)
+            result = inspect_disc(
+                self.device,
+                timeout=120.0,
+                output_callback=self.line_received.emit,
+                cancel_event=self._cancel_event,
+            )
         except Exception as exc:
             logger.exception("IdentifyWorker failed on %s", self.device)
             result = DiscInspectionResult(success=False, error_message=f"Inspection failed: {exc}")
@@ -415,6 +414,7 @@ class RipWorker(QThread):
         keep_going: bool = False,
         unknown_disc: bool = False,
         overwrite: bool = False,
+        raw_rescue: bool = False,
         initial_metadata: Optional[AlbumMetadata] = None,
         parent: Optional[QObject] = None,
     ) -> None:
@@ -434,6 +434,7 @@ class RipWorker(QThread):
         self.keep_going = keep_going
         self.unknown_disc = unknown_disc
         self.overwrite = overwrite
+        self.raw_rescue = raw_rescue
         self.initial_metadata = initial_metadata
 
         self.cancel_event = threading.Event()
@@ -490,6 +491,7 @@ class RipWorker(QThread):
                     keep_going=self.keep_going,
                     unknown_disc=self.unknown_disc,
                     overwrite=self.overwrite,
+                    raw_rescue=self.raw_rescue,
                 )
                 logger.debug(
                     "RipWorker workflow completed (device=%s job=%s result=%s cancelled=%s)",

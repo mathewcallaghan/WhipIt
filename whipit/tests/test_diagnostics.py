@@ -19,7 +19,10 @@ def test_diagnostic_report_structure(temp_env, monkeypatch):
     assert "[AccurateRip & Calibration]" in report
     assert "[Audio Toolchain]" in report
     assert "[Storage & Output Paths]" in report
+    assert "[CUETools Database (CTDB)]" in report
     assert "[Online Services]" in report
+    assert "GF(2^16) Repair Engine" in report
+    assert "CTDB Parity Cache" in report
 
     assert "/dev/sr0" in report
     assert "TEST_DRIVE_MODEL" in report
@@ -318,3 +321,69 @@ def test_worker_debug_logging_records_lifecycle_and_exceptions(monkeypatch, capl
     assert any("IdentifyWorker starting" in m for m in msgs)
     assert any("IdentifyWorker failed on /dev/sr0" in m for m in msgs)
     assert any("IdentifyWorker finished" in m for m in msgs)
+
+
+def test_ctdb_diagnostics_self_test_and_endpoint(temp_env, monkeypatch) -> None:
+    import importlib
+    import urllib.error
+
+    from whipit.config import get_cache_dir
+    from whipit.diagnostics import _check_ctdb_endpoint, _check_ctdb_gf16_self_test
+    from whipit.models import NetworkTransientError
+    from whipit.repair import gf16
+
+    ok_gf, msg_gf = _check_ctdb_gf16_self_test()
+    assert ok_gf is True
+    assert "2/2 simulated errors corrected" in msg_gf
+
+    monkeypatch.setattr(gf16, "np", None)
+    ok_no_np, msg_no_np = _check_ctdb_gf16_self_test()
+    assert ok_no_np is False
+    assert "numpy" in msg_no_np.lower()
+    monkeypatch.undo()
+
+    monkeypatch.setattr("whipit.net.ctdb._fetch_ctdb_data", lambda *a, **kw: b"<ctdb/>")
+    assert _check_ctdb_endpoint() == (True, "Connected (HTTP 200)")
+
+    def _raise_404(*a, **kw):
+        err = urllib.error.HTTPError("http://db.cuetools.net/lookup2.php", 404, "Not Found", {}, None)
+        raise NetworkTransientError("CTDB fetch failed: HTTP Error 404") from err
+
+    monkeypatch.setattr("whipit.net.ctdb._fetch_ctdb_data", _raise_404)
+    assert _check_ctdb_endpoint() == (True, "Reachable (HTTP 404)")
+
+    def _raise_502(*a, **kw):
+        err = urllib.error.HTTPError("http://db.cuetools.net/lookup2.php", 502, "Bad Gateway", {}, None)
+        raise NetworkTransientError("CTDB fetch failed: HTTP Error 502") from err
+
+    monkeypatch.setattr("whipit.net.ctdb._fetch_ctdb_data", _raise_502)
+    ok_502, msg_502 = _check_ctdb_endpoint()
+    assert ok_502 is False
+    assert "HTTP 502" in msg_502
+
+    def _raise_oversize(*a, **kw):
+        raise ValueError("Response exceeds size limit")
+
+    monkeypatch.setattr("whipit.net.ctdb._fetch_ctdb_data", _raise_oversize)
+    assert _check_ctdb_endpoint() == (True, "Connected (Response received)")
+
+    ctdb_cache = get_cache_dir() / "ctdb"
+    ctdb_cache.mkdir(parents=True, exist_ok=True)
+    (ctdb_cache / "sample.ctdb").write_bytes(b"DATA")
+
+    monkeypatch.setattr("whipit.diagnostics.fetch_bounded", lambda *a, **kw: b"{}")
+    monkeypatch.setattr("whipit.net.ctdb._fetch_ctdb_data", lambda *a, **kw: b"<ctdb/>")
+    report = generate_diagnostic_report(selected_device=None, check_network=True)
+    assert "Cached: 1 file(s)" in report
+    assert "CUETools Database (CTDB): Connected (HTTP 200) [OK]" in report
+
+    orig_import = importlib.import_module
+
+    def _missing_defused(name: str, package: str | None = None):
+        if name == "defusedxml":
+            raise ImportError("No module named 'defusedxml'")
+        return orig_import(name, package)
+
+    monkeypatch.setattr("whipit.diagnostics.importlib.import_module", _missing_defused)
+    report_missing = generate_diagnostic_report(selected_device=None, check_network=False)
+    assert "defusedxml: Not installed (required for CTDB repair) [WARN]" in report_missing

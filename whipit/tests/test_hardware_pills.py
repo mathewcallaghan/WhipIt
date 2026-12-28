@@ -138,7 +138,7 @@ def test_uncataloged_badge_visibility_and_custom_metadata_transition(
     )
     panel._on_identify_finished(uncat, silent=True)
     assert panel.uncataloged_badge.isHidden() is False
-    assert "Uncataloged Disc" in panel.uncataloged_badge.text()
+    assert "Uncatalogued CD" in panel.uncataloged_badge.text()
     assert panel.unknown_chk.isChecked() is True
 
     monkeypatch.setattr(

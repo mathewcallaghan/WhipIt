@@ -145,6 +145,7 @@ class RippingEngine:
         stalled_devices: Set[str],
         preserve_whipper_log: bool = False,
         effective_offset: Optional[int] = None,
+        fallback_reason: Optional[str] = None,
     ) -> Tuple[RawExtractionResult, int]:
         self.ui.on_log(
             LogLevel.HEADER,
@@ -209,6 +210,7 @@ class RippingEngine:
             output_callback=self.ui.on_whipper_output,
             event_callback=self.ui.on_whipper_event,
             drive_offset=raw_offset,
+            fallback_reason=fallback_reason,
         )
         raw_res = raw_extractor.run_raw_extraction(
             stage_dir=self.stage_dir,
@@ -650,10 +652,16 @@ class RippingEngine:
                         keep_going = True
                         break
                     elif err_choice.action == ExtractionErrorAction.RAW_SECTOR_FALLBACK:
+                        fb_reason = getattr(rip_res, "error_reason", None) or (
+                            f"Read stall on track {last_stalled_track}"
+                            if last_stalled_track is not None
+                            else "Whipper extraction failure"
+                        )
                         raw_res, capped_speed = self._run_raw_sector_recovery(
                             stalled_devices=stalled_devices,
                             preserve_whipper_log=True,
                             effective_offset=effective_offset,
+                            fallback_reason=fb_reason,
                         )
                         runner.speed = capped_speed
                         if raw_res.cancelled or (self.cancel_event and self.cancel_event.is_set()):

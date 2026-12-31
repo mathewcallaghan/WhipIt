@@ -25,6 +25,7 @@ from whipit.repair.ctdb import (
     repair_staged_flacs,
 )
 from whipit.ripping.raw import RAW_WARNING_TAG
+from whipit.ripping.reports import find_whipper_log
 from whipit.ripping.whipper import CTDBRepairEvent
 from whipit.ui.base import LogLevel, UserInteractionPort
 from whipit.validation.flac import read_flac_tag, remove_flac_tags, verify_flac_integrity, write_flac_tags
@@ -80,6 +81,27 @@ def _import_vorbis_tags(flac_path: Path, raw_tags: str) -> bool:
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("Could not restore Vorbis tags to %s: %s", flac_path.name, exc)
         return False
+
+
+CTDB_LOG_AUDIT_MARKER = "[WhipIt CTDB Verification & Repair]"
+
+
+def _append_ctdb_log_audit(stage_flac: Path, lines: Sequence[str]) -> None:
+    """Appends a concise, idempotent CTDB archival audit block to the staged .log file."""
+    log_path = find_whipper_log(stage_flac)
+    if not log_path or not log_path.is_file() or log_path.is_symlink() or log_path.name == "whipper_exec.log":
+        return
+    try:
+        content = log_path.read_text(encoding="utf-8", errors="replace")
+        if CTDB_LOG_AUDIT_MARKER in content:
+            return
+        sep = "-" * 79
+        prefix = "" if (not content or content.endswith("\n")) else "\n"
+        body = "\n".join(lines)
+        block = f"{prefix}\n{sep}\n{CTDB_LOG_AUDIT_MARKER}\n{body}\n{sep}\n"
+        log_path.write_text(content + block, encoding="utf-8")
+    except OSError as exc:
+        logger.debug("Could not append CTDB audit block to %s: %s", log_path.name, exc)
 
 
 def _restore_from_raw(raw_map: Dict[str, Path], stage_flac: Path, targets: Optional[Sequence[Path]] = None) -> None:
@@ -283,6 +305,13 @@ class CTDBService:
         if not outcome.success:
             _restore_from_raw(raw_map, stage_flac)
             reason = outcome.error_message or "Unable to verify or repair disc."
+            _append_ctdb_log_audit(
+                stage_flac,
+                [
+                    f"Status: Unverified ({reason})",
+                    f"TOCID: {tocid}",
+                ],
+            )
             logger.warning("[CTDB] Repair failed (repaired=False, sectors_fixed=0): %s", reason)
             if ui:
                 ui.on_log(LogLevel.WARN, f"[CTDB] Repair failed: {reason}")
@@ -327,6 +356,19 @@ class CTDBService:
                     )
                 return CTDBServiceResult(attempted=True, error_message=err_msg)
 
+            tracks_lbl = ", ".join(str(t) for t in outcome.repaired_tracks) or "N/A"
+            off_lbl = f"{outcome.matched_offset:+d}" if outcome.matched_offset is not None else "N/A"
+            conf_lbl = str(outcome.confidence) if outcome.confidence is not None else "N/A"
+            crc_lbl = f"{outcome.post_repair_crc32:08X}" if outcome.post_repair_crc32 is not None else "N/A"
+            _append_ctdb_log_audit(
+                stage_flac,
+                [
+                    "Status: Repaired & Verified Bit-Perfect",
+                    f"TOCID: {tocid} (Confidence: {conf_lbl}, Offset: {off_lbl}, CRC32: {crc_lbl})",
+                    f"Sectors Fixed: {outcome.sectors_fixed} ({outcome.samples_fixed} samples)",
+                    f"Repaired Track(s): {tracks_lbl}",
+                ],
+            )
             crc_note = (
                 f", post_repair_crc32={outcome.post_repair_crc32:08X}"
                 if outcome.post_repair_crc32 is not None
@@ -375,6 +417,16 @@ class CTDBService:
 
         for staged_path in raw_warning_files:
             remove_flac_tags(staged_path, ["WARNING"])
+        off_lbl = f"{outcome.matched_offset:+d}" if outcome.matched_offset is not None else "N/A"
+        conf_lbl = str(outcome.confidence) if outcome.confidence is not None else "N/A"
+        crc_lbl = f"{outcome.matched_crc32:08X}" if outcome.matched_crc32 is not None else "N/A"
+        _append_ctdb_log_audit(
+            stage_flac,
+            [
+                "Status: Verified Bit-Perfect (No repair required)",
+                f"TOCID: {tocid} (Confidence: {conf_lbl}, Offset: {off_lbl}, CRC32: {crc_lbl})",
+            ],
+        )
         crc_note = (
             f", DB match CRC32={outcome.matched_crc32:08X}"
             if outcome.matched_crc32 is not None

@@ -1743,6 +1743,26 @@ class DrivePanel(QWidget):
             else:
                 self.release_combo_row.setVisible(False)
 
+            if prov == "musicbrainz" and chosen.mbid and _MBID_RE.fullmatch(chosen.mbid.strip()):
+                cache_key = (chosen.mbid, self.session.disc_number)
+                if chosen.tracks:
+                    self._release_cache[cache_key] = (self.session.discogs_url or None, list(chosen.tracks))
+                elif cache_key in self._release_cache and self._release_cache[cache_key][1]:
+                    cached_discogs, cached_tracks = self._release_cache[cache_key]
+                    self.session.discogs_url = cached_discogs or self.session.discogs_url
+                    self.session.tracks = list(cached_tracks)
+                    self._update_links_display()
+                    self._populate_track_table(cached_tracks)
+                else:
+                    self._trigger_release_details_lookup(
+                        chosen.mbid,
+                        barcode=chosen.barcode or self.session.barcode,
+                        artist=chosen.artist if chosen.artist != "Unknown Artist" else None,
+                        title=chosen.title if chosen.title != "Unknown Album" else None,
+                        expected_tracks=self._last_inspection.tracks_count if self._last_inspection else None,
+                        disc_number=self.session.disc_number,
+                        disc_id=None,
+                    )
             if prov == "musicbrainz" and chosen.mbid and not self.session.art_is_user_selected:
                 alt_mbids = [
                     r.mbid
@@ -2794,7 +2814,7 @@ class DrivePanel(QWidget):
             total_discs,
             self.session.mb_release_overridden,
         )
-        if not self.session.mb_release_overridden:
+        if self.session.mbid == mbid and not self.session.mb_release_overridden:
             if disc_number is not None and (self.session.disc_number is None or self.session.disc_number == disc_number):
                 self.session.disc_number = disc_number
             if total_discs is not None and (self.session.total_discs is None or self.session.total_discs == total_discs):
@@ -3440,6 +3460,9 @@ class DrivePanel(QWidget):
             disambiguation=getattr(rel, "disambiguation", None) or "",
             barcode=getattr(rel, "barcode", None) or self.session.barcode,
         )
+        win = self.window()
+        if win and hasattr(win, "_update_batch_bar"):
+            win._update_batch_bar()
 
     def _on_prompt_requested(self, *args) -> None:
         if len(args) == 1 and hasattr(args[0], "prompt_type"):

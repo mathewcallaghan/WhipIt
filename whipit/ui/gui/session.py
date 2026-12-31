@@ -139,6 +139,8 @@ class ActiveSession:
         if prov == "musicbrainz" and release.mbid:
             self.mbid = release.mbid
             self.mb_url = f"https://musicbrainz.org/release/{release.mbid}"
+            self.discogs_release_id = None
+            self.discogs_url = None
         else:
             self.mbid = None
             self.mb_url = None
@@ -150,8 +152,8 @@ class ActiveSession:
         self.country = release.country or self.country
         self.year = release.year or self.year
         self.duration = release.duration or self.duration
-        self.disc_number = release.disc_number if release.disc_number is not None else self.disc_number
-        self.total_discs = release.total_discs if release.total_discs is not None else self.total_discs
+        self.disc_number = release.disc_number
+        self.total_discs = release.total_discs
         if release.tracks:
             self.tracks = list(release.tracks)
             for tr in release.tracks:

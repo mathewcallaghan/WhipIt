@@ -47,6 +47,7 @@ _RE_CDRDAO_TRACK_START = re.compile(
     re.IGNORECASE,
 )
 _RE_CDRDAO_TIMECODE = re.compile(r"^(\d{1,3}:\d{2}:\d{2})$")
+_RE_CDRDAO_Q_CRC = re.compile(r"Found\s+(\d+)\s+Q\s+sub-channels?\s+with\s+CRC\s+errors", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -188,6 +189,7 @@ class RawSectorExtractor:
         stall_timeout_seconds: float = 60.0,
         heartbeat_interval_seconds: float = 5.0,
         drive_offset: int = 0,
+        fallback_reason: Optional[str] = None,
     ) -> None:
         self.device_path = device_path
         self.speed = speed
@@ -197,6 +199,8 @@ class RawSectorExtractor:
         self.stall_timeout_seconds = stall_timeout_seconds
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
         self.drive_offset = int(drive_offset)
+        self.fallback_reason = (fallback_reason or "").strip() or None
+        self._last_q_crc_errors: Optional[int] = None
 
     @staticmethod
     def _get_active_wchan(proc: subprocess.Popen) -> Optional[str]:
@@ -309,6 +313,7 @@ class RawSectorExtractor:
         was_stalled = False
         tail_lines: List[str] = []
 
+        self._last_q_crc_errors = None
         track_spans: dict[int, Tuple[int, int]] = {}
         first_track = 1
         total_tracks = 0
@@ -438,6 +443,11 @@ class RawSectorExtractor:
                         speed_x=spd_x,
                     )
                 )
+                return
+
+            m_qcrc = _RE_CDRDAO_Q_CRC.search(clean)
+            if m_qcrc:
+                self._last_q_crc_errors = int(m_qcrc.group(1))
                 return
 
             if "reading toc" in clean.lower():
@@ -726,9 +736,25 @@ class RawSectorExtractor:
                 cue_lines.append("    INDEX 01 00:00:00")
             cue_path.write_text("\n".join(cue_lines) + "\n", encoding="utf-8")
 
+            speed_lbl = f"{int(self.speed)}x" if self.speed else "Auto"
+            trigger_lbl = (
+                f"Fallback after whipper error ({self.fallback_reason})"
+                if self.fallback_reason
+                else "Direct raw sector recovery"
+            )
+            drive_parts = [
+                f"Drive: {self.device_path}",
+                f"Read speed: {speed_lbl}",
+                f"Calibrated offset: {self.drive_offset:+d}",
+            ]
+            if self._last_q_crc_errors is not None:
+                drive_parts.append(f"Q sub-channel CRC errors: {self._last_q_crc_errors}")
             log_path = stage_dir / "raw_recovery.log"
             log_lines = [
                 "WhipIt emergency raw sector recovery log — NOT produced by whipper; no AccurateRip verification.",
+                "Extraction method: Raw sector recovery (cdrdao --read-raw --paranoia-mode 0)",
+                f"Trigger: {trigger_lbl}",
+                " | ".join(drive_parts),
                 "Health status: Extraction completed via raw sector recovery (unverified)",
                 "AccurateRip summary: Unverified (Raw sector recovery)",
             ]

@@ -318,6 +318,7 @@ class MusicBrainzProvider(BaseMetadataProvider):
         self,
         release_id: str,
         *,
+        expected_tracks: Optional[int] = None,
         timeout: float = 10.0,
         cancel_event: Optional[threading.Event] = None,
     ) -> ProviderLookupResult:
@@ -327,7 +328,7 @@ class MusicBrainzProvider(BaseMetadataProvider):
 
         cached = read_cached_json("mb_release", clean_id)
         if isinstance(cached, dict):
-            opt = _parse_release_dict(cached)
+            opt = _parse_release_dict(cached, expected_tracks=expected_tracks)
             return ProviderLookupResult(
                 provider_id=self.provider_id,
                 releases=[opt] if opt else [],
@@ -349,7 +350,7 @@ class MusicBrainzProvider(BaseMetadataProvider):
             )
 
         write_cached_json("mb_release", clean_id, data)
-        opt = _parse_release_dict(data)
+        opt = _parse_release_dict(data, expected_tracks=expected_tracks)
         return ProviderLookupResult(
             provider_id=self.provider_id,
             releases=[opt] if opt else [],

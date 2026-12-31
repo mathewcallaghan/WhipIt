@@ -377,8 +377,19 @@ class MetadataAggregatorService:
                         if cancel_event and cancel_event.is_set():
                             break
                         if cand.mbid and _MBID_RE.fullmatch(cand.mbid.strip()) and not cand.tracks:
-                            det = mb.fetch_by_release_id(cand.mbid, timeout=timeout, cancel_event=cancel_event)
+                            det = mb.fetch_by_release_id(
+                                cand.mbid,
+                                expected_tracks=expected_tracks,
+                                timeout=timeout,
+                                cancel_event=cancel_event,
+                            )
                             chosen_rel = det.releases[0] if det.releases else cand
+                            if not chosen_rel.tracks:
+                                logger.debug(
+                                    "MusicBrainz barcode candidate %s hydrated with 0 tracks (err=%s).",
+                                    cand.mbid,
+                                    det.error_message,
+                                )
                         else:
                             chosen_rel = cand
                         hydrated.append(

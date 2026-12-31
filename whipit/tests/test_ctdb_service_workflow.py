@@ -227,6 +227,13 @@ def test_workflow_ctdb_repairs_before_staged_ok_and_opus(
     assert "CTDB_REPAIRED=1" in tags
     assert "PRE_EMPHASIS=1" in tags
 
+    published_log = next(final_flac_dir.glob("*.log"))
+    log_text = published_log.read_text(encoding="utf-8")
+    assert "[WhipIt CTDB Verification & Repair]" in log_text
+    assert "Status: Repaired & Verified Bit-Perfect" in log_text
+    assert "Repaired Track(s): 2" in log_text
+    assert "[WhipIt Metadata Staging Audit]" in log_text
+
     dec = subprocess.run(
         ["flac", "-d", "-s", "-f", "--endian=little", "--sign=signed", "--force-raw-format", "-c", str(t2_final)],
         capture_output=True,

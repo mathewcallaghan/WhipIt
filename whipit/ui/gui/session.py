@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from whipit.models import AlbumMetadata, ReleaseOption, TrackInfo
 from whipit.ripping.identify import DiscInspectionResult
@@ -32,6 +32,12 @@ class ActiveSession:
     genre: Optional[str] = None
     mb_release_overridden: bool = False
     auto_mb_release_overridden: bool = False
+    source_provider: Optional[str] = None
+    external_id: Optional[str] = None
+    label: Optional[str] = None
+    matrix_info: Optional[str] = None
+    discogs_release_id: Optional[str] = None
+    track_isrcs: Dict[int, str] = field(default_factory=dict)
 
     # Track listing
     tracks: List[TrackInfo] = field(default_factory=list)
@@ -86,6 +92,12 @@ class ActiveSession:
             self.cat_no = result.cat_no
             self.disc_number = result.disc_number
             self.total_discs = result.total_discs
+            self.source_provider = getattr(result, "source_provider", None)
+            self.external_id = getattr(result, "external_id", None)
+            self.label = getattr(result, "label", None)
+            self.matrix_info = getattr(result, "matrix_info", None)
+            self.discogs_release_id = getattr(result, "discogs_release_id", None)
+            self.track_isrcs = dict(getattr(result, "track_isrcs", None) or {})
             self.tracks = list(result.tracks)
             self.matching_releases = list(result.matching_releases)
             if self.matching_releases and self.matching_releases[0].year:
@@ -104,6 +116,13 @@ class ActiveSession:
             self.total_discs = result.total_discs
             self.year = None
             self.genre = None
+            self.source_provider = None
+            self.external_id = None
+            self.label = None
+            self.matrix_info = None
+            self.discogs_release_id = None
+            self.barcode = getattr(result, "barcode", None)
+            self.track_isrcs = dict(getattr(result, "track_isrcs", None) or {})
             self.tracks.clear()
             self.matching_releases.clear()
 
@@ -112,9 +131,21 @@ class ActiveSession:
         self.auto_mb_release_overridden = False
         self.artist = release.artist
         self.title = release.title
-        self.mbid = release.mbid
-        self.mb_url = f"https://musicbrainz.org/release/{release.mbid}"
-        self.barcode = release.barcode
+        prov = getattr(release, "source_provider", "musicbrainz") or "musicbrainz"
+        self.source_provider = prov
+        self.external_id = getattr(release, "external_id", None)
+        self.label = getattr(release, "label", None) or self.label
+        self.matrix_info = getattr(release, "matrix_info", None) or self.matrix_info
+        if prov == "musicbrainz" and release.mbid:
+            self.mbid = release.mbid
+            self.mb_url = f"https://musicbrainz.org/release/{release.mbid}"
+        else:
+            self.mbid = None
+            self.mb_url = None
+            if prov == "discogs" and self.external_id:
+                self.discogs_release_id = self.external_id
+                self.discogs_url = f"https://www.discogs.com/release/{self.external_id}"
+        self.barcode = release.barcode or self.barcode
         self.cat_no = release.cat_no
         self.country = release.country or self.country
         self.year = release.year or self.year
@@ -123,6 +154,9 @@ class ActiveSession:
         self.total_discs = release.total_discs if release.total_discs is not None else self.total_discs
         if release.tracks:
             self.tracks = list(release.tracks)
+            for tr in release.tracks:
+                if getattr(tr, "isrc", None):
+                    self.track_isrcs.setdefault(tr.number, tr.isrc)
         else:
             self.tracks.clear()
 
@@ -163,6 +197,12 @@ class ActiveSession:
         self.mb_lookup_url = None
         self.mb_release_overridden = False
         self.auto_mb_release_overridden = False
+        self.source_provider = None
+        self.external_id = None
+        self.label = None
+        self.matrix_info = None
+        self.discogs_release_id = None
+        self.track_isrcs.clear()
         self.has_pre_emphasis = False
         self.pre_emphasis_tracks.clear()
         self.pre_emphasis_source = None
@@ -202,4 +242,10 @@ class ActiveSession:
             clear_musicbrainz_release_id=bool(self.mb_release_overridden or self.auto_mb_release_overridden),
             pre_emphasis_tracks=[] if self.pre_emphasis_ignored else list(self.pre_emphasis_tracks),
             pre_emphasis_ignored=bool(self.pre_emphasis_ignored),
+            source_provider=self.source_provider,
+            barcode=self.barcode,
+            label=self.label,
+            matrix_info=self.matrix_info,
+            discogs_release_id=self.discogs_release_id,
+            track_isrcs=dict(self.track_isrcs),
         )

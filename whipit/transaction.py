@@ -154,6 +154,8 @@ def _build_pressing_suffix(metadata: AlbumMetadata) -> str:
             components.append(f"Cat# {clean_cat}")
     elif getattr(metadata, "musicbrainz_id", None):
         components.append(f"MBID {metadata.musicbrainz_id[:8]}")
+    elif getattr(metadata, "discogs_release_id", None):
+        components.append(f"Discogs {metadata.discogs_release_id}")
     return ", ".join(components) if components else "Alternate Pressing"
 
 
@@ -215,9 +217,24 @@ class ArchiveTransactionManager:
 
         existing_id = self._existing_release_id(final_flac)
         new_id = self.manifest.metadata.musicbrainz_id
+        existing_dg_id: Optional[str] = None
+        if final_flac.exists():
+            flacs_check = sorted(list(final_flac.rglob("*.flac")))
+            if flacs_check:
+                dg_raw = read_flac_tag(flacs_check[0], "DISCOGS_RELEASE_ID")
+                existing_dg_id = dg_raw.strip() if dg_raw else None
+        new_dg_id = getattr(self.manifest.metadata, "discogs_release_id", None)
+
         if existing_id and new_id and existing_id != new_id:
             diff_msg = (
                 "⚠️ WARNING: The existing archive is a DIFFERENT MusicBrainz release "
+                "of this album. Overwriting will replace it; a backup will be kept."
+            )
+            warning = f"{warning}\n{diff_msg}" if warning else diff_msg
+            is_downgrade = True
+        elif existing_dg_id and new_dg_id and existing_dg_id != new_dg_id:
+            diff_msg = (
+                "⚠️ WARNING: The existing archive is a DIFFERENT Discogs release "
                 "of this album. Overwriting will replace it; a backup will be kept."
             )
             warning = f"{warning}\n{diff_msg}" if warning else diff_msg

@@ -29,6 +29,7 @@ from whipit.config import (
     is_usb_drive,
     load_preferences,
 )
+from whipit.metadata import redact_secrets
 from whipit.net import fetch_bounded
 
 
@@ -349,7 +350,28 @@ def generate_diagnostic_report(selected_device: Optional[str] = None, check_netw
     except OSError as exc:
         item("CTDB Parity Cache", f"{ctdb_cache_dir} (Error: {exc})", "WARN")
 
-    # 7. Online Services
+    # 7. Metadata Providers
+    section("Metadata Providers")
+    item("Provider Priority", ", ".join(prefs.metadata_providers))
+    item(
+        "Discogs Enrichment",
+        "Enabled" if prefs.enable_discogs_enrichment else "Disabled in Preferences",
+        "OK" if prefs.enable_discogs_enrichment else "INFO",
+    )
+    item(
+        "Discogs API Token",
+        "Configured (Redacted)" if prefs.discogs_token else "Not configured (Search disabled)",
+        "OK" if prefs.discogs_token else "INFO",
+    )
+    item(
+        "AcoustID Fallback",
+        "Enabled" if prefs.enable_acoustid_fallback else "Disabled in Preferences",
+        "OK" if prefs.enable_acoustid_fallback else "INFO",
+    )
+    fpcalc_path = shutil.which("fpcalc")
+    item("fpcalc (Chromaprint)", fpcalc_path or "Not installed", "OK" if fpcalc_path else "OPTIONAL (Missing)")
+
+    # 8. Online Services
     section("Online Services")
     if check_network:
         try:
@@ -380,4 +402,4 @@ def generate_diagnostic_report(selected_device: Optional[str] = None, check_netw
 
     lines.append("=" * 70)
     lines.append("End of Diagnostic Report\n")
-    return "\n".join(lines)
+    return redact_secrets("\n".join(lines), prefs.configured_secrets())

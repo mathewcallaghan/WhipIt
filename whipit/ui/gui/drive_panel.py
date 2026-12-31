@@ -12,8 +12,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import Qt, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QFont, QImage, QMouseEvent, QPainter, QPixmap
+from PyQt6.QtCore import QSize, Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QImage, QMouseEvent, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -124,6 +124,7 @@ from whipit.ui.gui.styles import (
 )
 from whipit.ui.gui.widgets import SectorHealthHeatmap, TrackTableWidget
 from whipit.ui.gui.worker import (
+    BarcodeLookupWorker,
     CloseWorker,
     CoverArtWorker,
     DrivePollWorker,
@@ -246,6 +247,17 @@ def format_accuraterip_verdict(
     return "", "", ""
 
 
+def _make_barcode_icon(color_hex: str = "#ECECF1") -> QIcon:
+    pix = QPixmap(20, 14)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    color = QColor(color_hex)
+    for x, w in ((1, 2), (4, 1), (6, 2), (9, 1), (11, 1), (13, 2), (16, 1), (18, 1)):
+        painter.fillRect(x, 1, w, 12, color)
+    painter.end()
+    return QIcon(pix)
+
+
 def _get_override(name: str, fallback: Any) -> Any:
     try:
         import whipit.ui.gui.main_window as mw
@@ -278,6 +290,7 @@ class DrivePanel(QWidget):
         self.worker: Optional[RipWorker] = None
         self.calibrate_worker: Optional[Any] = None
         self.identify_worker: Optional[IdentifyWorker] = None
+        self.barcode_worker: Optional[BarcodeLookupWorker] = None
         self.details_worker: Optional[ReleaseDetailsWorker] = None
         self.cover_worker: Optional[CoverArtWorker] = None
         self.poll_worker: Optional[DrivePollWorker] = None
@@ -959,7 +972,19 @@ class DrivePanel(QWidget):
         table_header.addWidget(self.tracklist_header_lbl)
         table_header.addStretch()
 
-        self.edit_meta_btn = QPushButton("✏️ Edit Info...")
+        self.lookup_barcode_btn = QPushButton()
+        self.lookup_barcode_btn.setObjectName("lookupBarcodeBtn")
+        self.lookup_barcode_btn.setIcon(_make_barcode_icon())
+        self.lookup_barcode_btn.setIconSize(QSize(20, 14))
+        self.lookup_barcode_btn.setFixedSize(32, 26)
+        self.lookup_barcode_btn.setAccessibleName("Lookup Barcode")
+        self.lookup_barcode_btn.setToolTip(
+            "Look up album metadata by cover barcode (UPC/EAN) or catalog number"
+        )
+        self.lookup_barcode_btn.clicked.connect(self._open_barcode_lookup_dialog)
+        table_header.addWidget(self.lookup_barcode_btn)
+
+        self.edit_meta_btn = QPushButton("✏️")
         self.edit_meta_btn.setFixedHeight(26)
         self.edit_meta_btn.setStyleSheet(STYLE_COMPACT_BTN)
         self.edit_meta_btn.clicked.connect(self._open_edit_metadata_dialog)
@@ -1140,6 +1165,22 @@ class DrivePanel(QWidget):
             except Exception:
                 pass
             self.details_worker = None
+
+        if self.barcode_worker:
+            for sig_obj, slot in (
+                (getattr(self.barcode_worker, "lookup_completed", None), self._on_barcode_lookup_finished),
+                (getattr(self.barcode_worker, "finished", None), self._clear_barcode_worker),
+            ):
+                if sig_obj is not None:
+                    try:
+                        sig_obj.disconnect(slot)
+                    except Exception:
+                        pass
+            try:
+                self.barcode_worker.cancel()
+            except Exception:
+                pass
+            self.barcode_worker = None
 
         if self.cover_worker:
             for sig_obj, slot in (
@@ -1591,6 +1632,144 @@ class DrivePanel(QWidget):
         self.track_placeholder.setVisible(False)
         self.tracklist_header_lbl.setText(f"Track Listing ({len(tracks)} Tracks)")
 
+    def _open_barcode_lookup_dialog(self) -> None:
+        from whipit.ui.gui.main_window import _is_worker_running
+
+        if (
+            _is_worker_running(self.worker)
+            or _is_worker_running(self.identify_worker)
+            or _is_worker_running(self.barcode_worker)
+        ):
+            return
+        query, ok = QInputDialog.getText(
+            self,
+            "Lookup by Barcode",
+            "Enter the barcode (UPC/EAN) or catalog number from the CD cover:",
+            text=self.session.barcode or "",
+        )
+        if not ok or not query.strip():
+            return
+        self._start_barcode_lookup(query.strip())
+
+    def _start_barcode_lookup(self, query: str) -> None:
+        expected_tracks: Optional[int] = None
+        if self._last_inspection and self._last_inspection.tracks_count:
+            expected_tracks = self._last_inspection.tracks_count
+        elif self.session.tracks:
+            expected_tracks = len(self.session.tracks)
+
+        self._set_controls_running(True)
+        self.rip_progress_bar.setRange(0, 0)
+        self.rip_progress_bar.setFormat(f"Looking up barcode {query}...")
+        self.phase_detail_lbl.setText(f"Searching configured providers for '{query}'...")
+
+        WorkerClass = _get_override("BarcodeLookupWorker", BarcodeLookupWorker)
+        self.barcode_worker = WorkerClass(query, expected_tracks=expected_tracks, parent=None)
+        tracker = _get_override("_track_detached_worker", lambda w: w)
+        tracker(self.barcode_worker)
+        self.barcode_worker.lookup_completed.connect(self._on_barcode_lookup_finished)
+        self.barcode_worker.finished.connect(self._clear_barcode_worker)
+        self.barcode_worker.start()
+
+    def _clear_barcode_worker(self) -> None:
+        self.barcode_worker = None
+        self._set_controls_running(False)
+        self.start_btn.setEnabled(self.is_ready_to_rip)
+        if self.rip_progress_bar.format().startswith("Looking up barcode "):
+            self.rip_progress_bar.setRange(0, 100)
+            self.rip_progress_bar.setValue(0)
+            self.rip_progress_bar.setFormat("Idle")
+
+    def _on_barcode_lookup_finished(self, query: str, result: Any) -> None:
+        self._set_controls_running(False)
+        self.start_btn.setEnabled(self.is_ready_to_rip)
+        if self.rip_progress_bar.format().startswith("Looking up barcode "):
+            self.rip_progress_bar.setRange(0, 100)
+            self.rip_progress_bar.setValue(0)
+            self.rip_progress_bar.setFormat("Idle")
+
+        releases: List[ReleaseOption] = list(getattr(result, "releases", None) or ())
+        if releases:
+            chosen = releases[0]
+            self.session.matching_releases = releases
+            self.session.select_release(chosen)
+            prov = getattr(chosen, "source_provider", None) or "musicbrainz"
+            if prov == "discogs" and chosen.external_id:
+                self.session.discogs_url = f"https://www.discogs.com/release/{chosen.external_id}"
+                self.session.discogs_release_id = chosen.external_id
+            digits = re.sub(r"\D+", "", query)
+            if not self.session.barcode and len(digits) >= 6 and re.fullmatch(r"[\d\s-]+", query):
+                self.session.barcode = digits
+            self.unknown_chk.setChecked(True)
+
+            prov_labels = {"musicbrainz": "MusicBrainz", "discogs": "Discogs", "cdtext": "CD-TEXT"}
+            prov_disp = prov_labels.get(prov, prov.upper())
+            self.uncataloged_badge.setText(f"ℹ {prov_disp} (Barcode)")
+            self.uncataloged_badge.setStyleSheet(LED_PILL_CYAN)
+            self.uncataloged_badge.setToolTip(
+                f"Metadata matched via barcode/catalog lookup from {prov_disp} (not TOC-verified)."
+            )
+            self.uncataloged_badge.setVisible(True)
+            self.album_title_lbl.setText(self.session.display_title)
+            self._populate_track_table(list(chosen.tracks))
+            self._update_links_display()
+            self.phase_detail_lbl.setText(f"✓ Barcode match ({prov_disp}): {self.session.display_title}")
+            self.log_emitted.emit(
+                f"[{self.device_path or 'Drive'}] Barcode '{query}' matched {len(releases)} release(s) via {prov_disp}."
+            )
+
+            if len(releases) > 1:
+                self.release_combo.blockSignals(True)
+                self.release_combo.clear()
+                providers_present = {getattr(r, "source_provider", "musicbrainz") for r in releases}
+                show_prov = providers_present != {"musicbrainz"}
+                prov_names = {"musicbrainz": "MB", "discogs": "Discogs", "cdtext": "CD-TEXT"}
+                for r in releases:
+                    det = []
+                    if show_prov:
+                        p_key = getattr(r, "source_provider", "musicbrainz") or "musicbrainz"
+                        det.append(prov_names.get(p_key, p_key))
+                    if r.country:
+                        det.append(r.country)
+                    if r.year:
+                        det.append(r.year)
+                    if r.cat_no:
+                        det.append(f"Cat: {r.cat_no}")
+                    extra = f" [{', '.join(det)}]" if det else ""
+                    self.release_combo.addItem(f"{r.title}{extra}")
+                self.release_combo.setCurrentIndex(0)
+                self.release_combo.blockSignals(False)
+                self.release_combo_row.setVisible(True)
+            else:
+                self.release_combo_row.setVisible(False)
+
+            if prov == "musicbrainz" and chosen.mbid and not self.session.art_is_user_selected:
+                alt_mbids = [
+                    r.mbid
+                    for r in releases
+                    if r.mbid and r.mbid != chosen.mbid and getattr(r, "source_provider", "musicbrainz") == "musicbrainz"
+                ]
+                self._fetch_cover_art(chosen.mbid, alternate_mbids=alt_mbids)
+            win = self.window()
+            if win and hasattr(win, "_update_batch_bar"):
+                win._update_batch_bar()
+            return
+
+        checked = list(getattr(result, "checked_providers", None) or ())
+        failed = dict(getattr(result, "failed_providers", None) or {})
+        prov_names = {"musicbrainz": "MusicBrainz", "discogs": "Discogs"}
+        if checked:
+            parts = [
+                f"{prov_names.get(p, p)} ({failed[p]})" if p in failed else prov_names.get(p, p)
+                for p in checked
+            ]
+            msg = f"No matching releases found for '{query}' (checked: {', '.join(parts)})."
+        else:
+            msg = f"No eligible metadata providers could query '{query}'."
+        self.phase_detail_lbl.setText(f"ℹ {msg}")
+        self.log_emitted.emit(f"[{self.device_path or 'Drive'}] {msg}")
+        show_message_dialog(self, QMessageBox.Icon.Information, "Barcode Lookup", msg)
+
     def _open_edit_metadata_dialog(self) -> None:
         tracks_to_edit = list(self.session.tracks)
         if not tracks_to_edit and self._last_inspection and self._last_inspection.tracks_count:
@@ -1762,6 +1941,20 @@ class DrivePanel(QWidget):
             dur_str = f", total duration {self._last_inspection.duration}" if self._last_inspection.duration else ""
             lines.append(f"- {self._last_inspection.tracks_count} audio tracks{dur_str}.")
         lines.append("- Track timings matched against disc TOC.")
+        if self.session.source_provider and self.session.source_provider != "musicbrainz":
+            lines.append(f"- Reference metadata retrieved from {self.session.source_provider.upper()}:")
+            if self.session.artist != "Unknown Artist" or self.session.title != "Unknown Album":
+                lines.append(f"  Album: {self.session.artist} - {self.session.title}")
+            if self.session.barcode:
+                lines.append(f"  Barcode: {self.session.barcode}")
+            if self.session.cat_no:
+                lines.append(f"  Catalog#: {self.session.cat_no}")
+            if self.session.label:
+                lines.append(f"  Label: {self.session.label}")
+            for tr in self.session.tracks:
+                dur_part = f" ({tr.duration})" if tr.duration else ""
+                art_part = f"{tr.artist} - " if tr.artist else ""
+                lines.append(f"  {tr.number:02d}. {art_part}{tr.title}{dur_part}")
         if self.session.discogs_url:
             lines.append(f"- Discogs release reference: {self.session.discogs_url}")
 
@@ -1881,7 +2074,7 @@ class DrivePanel(QWidget):
         self.start_btn.setText(f"Identifying ({dev_short})..." if dev_short else "Identifying...")
         self.status_changed.emit(self.device_path or "", "Identifying...")
         self.rip_progress_bar.setRange(0, 0)
-        self.rip_progress_bar.setFormat("Reading Table of Contents & querying MusicBrainz...")
+        self.rip_progress_bar.setFormat("Reading Table of Contents & querying metadata providers...")
         self.phase_detail_lbl.setText(f"Inspecting Table of Contents on {dev}...")
 
         WorkerClass = _get_override("IdentifyWorker", IdentifyWorker)
@@ -1958,7 +2151,7 @@ class DrivePanel(QWidget):
         dev_short = Path(self.device_path).name if self.device_path else ""
         self.start_btn.setText(f"Start Rip ({dev_short})" if dev_short else "Start Rip")
         self.start_btn.setEnabled(self.is_ready_to_rip)
-        if self.rip_progress_bar.format() == "Reading Table of Contents & querying MusicBrainz...":
+        if self.rip_progress_bar.format() == "Reading Table of Contents & querying metadata providers...":
             self.rip_progress_bar.setRange(0, 100)
             self.rip_progress_bar.setValue(0)
             self.rip_progress_bar.setFormat("Idle")
@@ -1986,14 +2179,26 @@ class DrivePanel(QWidget):
         dev_short = Path(self.device_path).name if self.device_path else ""
         self.start_btn.setText(f"Start Rip ({dev_short})" if dev_short else "Start Rip")
         self.start_btn.setEnabled(self.is_ready_to_rip)
-        if self.rip_progress_bar.format() == "Reading Table of Contents & querying MusicBrainz...":
+        if self.rip_progress_bar.format() == "Reading Table of Contents & querying metadata providers...":
             self.rip_progress_bar.setRange(0, 100)
             self.rip_progress_bar.setValue(0)
             self.rip_progress_bar.setFormat("Idle")
 
         if result.success and (result.artist != "Unknown Artist" or result.mb_url):
-            self.unknown_chk.setChecked(False)
-            self.uncataloged_badge.setVisible(False)
+            prov = getattr(result, "source_provider", None) or "musicbrainz"
+            if prov != "musicbrainz" and not result.mbid:
+                self.unknown_chk.setChecked(True)
+                prov_labels = {"discogs": "Discogs", "cdtext": "CD-TEXT", "acoustid": "AcoustID"}
+                prov_disp = prov_labels.get(prov, prov.upper())
+                self.uncataloged_badge.setText(f"ℹ {prov_disp} Metadata")
+                self.uncataloged_badge.setStyleSheet(LED_PILL_CYAN)
+                self.uncataloged_badge.setToolTip(
+                    f"Metadata retrieved from {prov_disp} because no MusicBrainz TOC match was found."
+                )
+                self.uncataloged_badge.setVisible(True)
+            else:
+                self.unknown_chk.setChecked(False)
+                self.uncataloged_badge.setVisible(False)
             self.album_title_lbl.setText(self.session.display_title)
             self.phase_detail_lbl.setText(f"✓ Disc identified: {self.session.display_title}")
             self._set_pipeline_step("DISC_DETECTED")
@@ -2027,8 +2232,14 @@ class DrivePanel(QWidget):
             if len(self.session.matching_releases) > 1:
                 self.release_combo.blockSignals(True)
                 self.release_combo.clear()
+                providers_present = {getattr(r, "source_provider", "musicbrainz") for r in self.session.matching_releases}
+                show_prov = providers_present != {"musicbrainz"}
+                prov_names = {"musicbrainz": "MB", "discogs": "Discogs", "cdtext": "CD-TEXT"}
                 for r in self.session.matching_releases:
                     det = []
+                    if show_prov:
+                        p_key = getattr(r, "source_provider", "musicbrainz") or "musicbrainz"
+                        det.append(prov_names.get(p_key, p_key))
                     if r.country:
                         det.append(r.country)
                     if r.year:
@@ -2076,11 +2287,22 @@ class DrivePanel(QWidget):
             self._set_pipeline_step("DISC_DETECTED")
             self._update_links_display()
             self._render_cover_art_placeholder("No Cover Art\n\nClick to add")
-            err = result.error_message or "Could not retrieve disc metadata from MusicBrainz."
+            err = result.error_message or "Could not retrieve disc metadata from any configured provider."
             is_mb_down = bool(getattr(result, "mb_unavailable", False))
+            err_low = err.lower()
             is_uncataloged = (not is_mb_down) and (
                 bool(result.mb_lookup_url)
-                or any(k in err.lower() for k in ("not catalogued", "not cataloged", "not found in musicbrainz"))
+                or any(
+                    k in err_low
+                    for k in (
+                        "not catalogued",
+                        "not cataloged",
+                        "not found in musicbrainz",
+                        "no metadata was found",
+                        "no matching metadata was found",
+                        "no active metadata providers",
+                    )
+                )
             )
             if is_mb_down:
                 self.unknown_chk.setChecked(False)
@@ -2200,6 +2422,11 @@ class DrivePanel(QWidget):
             or self.session.year
             or self.session.genre
             or self.session.mb_release_overridden
+            or self.session.source_provider not in (None, "musicbrainz")
+            or self.session.discogs_release_id
+            or self.session.barcode
+            or self.session.label
+            or self.session.track_isrcs
             or self.session.has_pre_emphasis
             or self.session.pre_emphasis_ignored
             or any(tr.title for tr in self.session.tracks)
@@ -2456,6 +2683,7 @@ class DrivePanel(QWidget):
         self.identify_btn.setEnabled(not running)
         self.start_btn.setEnabled(not running)
         self.cancel_btn.setEnabled(running)
+        self.lookup_barcode_btn.setEnabled(not running)
         self.edit_meta_btn.setEnabled(not running)
         if running and not (_is_worker_running(self.worker) and not self.is_extracting_audio):
             self.eject_btn.setEnabled(False)
@@ -2463,9 +2691,18 @@ class DrivePanel(QWidget):
             self._refresh_eject_btn_enabled()
 
     def _on_log(self, level: LogLevel, message: str) -> None:
+        from whipit.ui.gui.main_window import _is_worker_running
+
         prefix = f"[{level.value}]"
         clean = message.strip("═ \n")
-        if clean and level in (LogLevel.INFO, LogLevel.OK, LogLevel.WARN, LogLevel.HEADER):
+        is_startup_notice = clean.lower().startswith("optional tool(s) not installed:")
+        is_identifying = _is_worker_running(self.identify_worker)
+        if (
+            clean
+            and level in (LogLevel.INFO, LogLevel.OK, LogLevel.WARN, LogLevel.HEADER)
+            and not is_startup_notice
+            and not is_identifying
+        ):
             self.phase_detail_lbl.setText(clean)
             if any(k in clean.lower() for k in ("calibrat", "accuraterip", "table of contents", "spin-up")):
                 fmt_low = self.rip_progress_bar.format().lower()
@@ -2499,16 +2736,39 @@ class DrivePanel(QWidget):
             expected_tracks=expected_tracks,
             disc_number=target_disc_no,
             disc_id=target_disc_id,
+            source_provider=self.session.source_provider or "musicbrainz",
+            external_id=self.session.external_id,
+            cat_no=self.session.cat_no,
             parent=None,
         )
         tracker = _get_override("_track_detached_worker", lambda w: w)
         tracker(self.details_worker)
         self.details_worker.details_found.connect(self._on_details_resolved)
+        if hasattr(self.details_worker, "enriched_details"):
+            self.details_worker.enriched_details.connect(self._on_enriched_details_resolved)
         self.details_worker.finished.connect(self._clear_details_worker)
         self.details_worker.start()
 
     def _clear_details_worker(self) -> None:
         self.details_worker = None
+
+    def _on_enriched_details_resolved(self, release_key: str, details: Any) -> None:
+        if self.session.mbid and release_key != self.session.mbid:
+            return
+        if not self.session.mb_release_overridden:
+            if getattr(details, "label", None) and not self.session.label:
+                self.session.label = details.label
+            if getattr(details, "cat_no", None) and not self.session.cat_no:
+                self.session.cat_no = details.cat_no
+            if getattr(details, "barcode", None) and not self.session.barcode:
+                self.session.barcode = details.barcode
+            if getattr(details, "matrix_info", None) and not self.session.matrix_info:
+                self.session.matrix_info = details.matrix_info
+            if getattr(details, "discogs_release_id", None) and not self.session.discogs_release_id:
+                self.session.discogs_release_id = details.discogs_release_id
+            for tr in getattr(details, "tracks", None) or ():
+                if getattr(tr, "isrc", None):
+                    self.session.track_isrcs.setdefault(tr.number, tr.isrc)
 
     def _trigger_release_details_lookup(self, mbid: str, **kwargs) -> None:
         win = self.window()
@@ -2798,6 +3058,22 @@ class DrivePanel(QWidget):
 
     def _on_whipper_output(self, line: str) -> None:
         try:
+            clean = line.strip()
+            if clean:
+                is_raw_msg = clean.startswith("[RawSectorExtractor]")
+                is_cdrdao_milestone = bool(
+                    re.match(
+                        r"^(?:Reading toc and track data|Copying audio tracks\s+\d|Track\s+\d+\.\.\.|"
+                        r"Encoding raw track\s+\d+|Found\s+\d+\s+Q sub-channels)",
+                        clean,
+                        re.IGNORECASE,
+                    )
+                )
+                if is_raw_msg or is_cdrdao_milestone:
+                    dev_tag = f"[{self.device_path}] " if self.device_path else ""
+                    self.log_emitted.emit(f"{dev_tag}{clean}")
+                    if is_raw_msg and "Waiting for drive sector response" in clean:
+                        self.phase_detail_lbl.setText(clean.replace("[RawSectorExtractor] ", ""))
             ev = self._whipper_parser.parse_line(line)
             if ev:
                 self._on_whipper_event(ev)
@@ -3124,7 +3400,10 @@ class DrivePanel(QWidget):
         self.session.select_release(rel)
         self.album_title_lbl.setText(self.session.display_title)
         self._update_links_display()
-        cache_key = (rel.mbid, self.session.disc_number)
+        prov = getattr(rel, "source_provider", "musicbrainz") or "musicbrainz"
+        is_mb = prov == "musicbrainz" and bool(rel.mbid) and bool(_MBID_RE.fullmatch(rel.mbid.strip()))
+        self.unknown_chk.setChecked(not is_mb)
+        cache_key = (rel.mbid or f"{prov}:{rel.external_id}", self.session.disc_number)
         if rel.tracks:
             self._populate_track_table(rel.tracks)
         elif cache_key in self._release_cache and self._release_cache[cache_key][1]:
@@ -3133,7 +3412,7 @@ class DrivePanel(QWidget):
             self.session.tracks = list(cached_tracks)
             self._update_links_display()
             self._populate_track_table(cached_tracks)
-        elif rel.mbid:
+        elif is_mb:
             self._trigger_release_details_lookup(
                 rel.mbid,
                 barcode=rel.barcode,
@@ -3143,8 +3422,12 @@ class DrivePanel(QWidget):
                 disc_number=self.session.disc_number,
                 disc_id=getattr(self._last_inspection, "disc_id", None),
             )
-        if rel.mbid and not self.session.art_is_user_selected:
-            alt_mbids = [r.mbid for r in self.session.matching_releases if r.mbid and r.mbid != rel.mbid]
+        if is_mb and not self.session.art_is_user_selected:
+            alt_mbids = [
+                r.mbid
+                for r in self.session.matching_releases
+                if r.mbid and r.mbid != rel.mbid and getattr(r, "source_provider", "musicbrainz") == "musicbrainz"
+            ]
             self._fetch_cover_art(rel.mbid, alternate_mbids=alt_mbids)
         raw_stdout = (
             getattr(self._last_inspection, "raw_info_stdout", "")
@@ -3180,9 +3463,15 @@ class DrivePanel(QWidget):
             return prompt_insert_disc_dialog(self, dev, hw_id, avail, menu)
         if prompt_type == "prompt_select_release":
             releases: List[ReleaseOption] = payload
+            prov_names = {"musicbrainz": "MusicBrainz", "discogs": "Discogs", "cdtext": "CD-TEXT"}
+            providers_present = {getattr(r, "source_provider", "musicbrainz") or "musicbrainz" for r in releases}
+            show_prov = providers_present != {"musicbrainz"}
             items = []
             for r in releases:
                 det = []
+                if show_prov:
+                    p_key = getattr(r, "source_provider", "musicbrainz") or "musicbrainz"
+                    det.append(prov_names.get(p_key, p_key))
                 if r.country:
                     det.append(r.country)
                 if r.cat_no:
@@ -3192,7 +3481,7 @@ class DrivePanel(QWidget):
             choice, ok = QInputDialog.getItem(
                 self,
                 "Select Pressing",
-                f"MusicBrainz matched {len(releases)} releases for this disc:\nSelect your edition:",
+                f"Matched {len(releases)} releases for this disc:\nSelect your edition:",
                 items,
                 0,
                 False,
@@ -3259,7 +3548,7 @@ class DrivePanel(QWidget):
             return prompt_yes_no_dialog(
                 self,
                 "Disc Not Found Online",
-                "This Audio CD was not found in the online MusicBrainz database.\n\n"
+                "This Audio CD was not found in the online metadata databases.\n\n"
                 "Continue ripping with generic track titles (which you can edit)?",
             )
         if prompt_type == "prompt_pre_emphasis":

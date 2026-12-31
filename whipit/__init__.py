@@ -4,7 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-__version__ = "2.7.0"
+__version__ = "2.8.0"
 
 try:
     _root = Path(__file__).resolve().parent.parent

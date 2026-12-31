@@ -196,6 +196,15 @@ class TrackInfo(BaseModel):
     title: str
     artist: Optional[str] = None
     duration: Optional[str] = None
+    isrc: Optional[str] = None
+
+    @field_validator("isrc", mode="before")
+    @classmethod
+    def _validate_isrc(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip().upper()
+        return cleaned or None
 
 
 class DiscTOCInfo(BaseModel):
@@ -243,7 +252,7 @@ class DiscTOCInfo(BaseModel):
 
 
 class ReleaseOption(BaseModel):
-    mbid: str
+    mbid: str = ""
     artist: str = "Unknown Artist"
     title: str = "Unknown Album"
     country: Optional[str] = None
@@ -256,6 +265,10 @@ class ReleaseOption(BaseModel):
     total_discs: Optional[int] = None
     disambiguation: Optional[str] = None
     tracks: List[TrackInfo] = Field(default_factory=list)
+    source_provider: str = "musicbrainz"
+    external_id: Optional[str] = None
+    label: Optional[str] = None
+    matrix_info: Optional[str] = None
 
 
 class DeviceInfo(BaseModel):
@@ -285,11 +298,29 @@ class AlbumMetadata(BaseModel):
     clear_musicbrainz_release_id: bool = False
     pre_emphasis_tracks: List[int] = Field(default_factory=list)
     pre_emphasis_ignored: bool = False
+    source_provider: Optional[str] = None
+    barcode: Optional[str] = None
+    label: Optional[str] = None
+    matrix_info: Optional[str] = None
+    discogs_release_id: Optional[str] = None
+    discogs_artist_id: Optional[str] = None
+    track_isrcs: Dict[int, str] = Field(default_factory=dict)
 
     @field_validator("pre_emphasis_tracks", mode="after")
     @classmethod
     def _validate_pre_emphasis_tracks(cls, v: List[int]) -> List[int]:
         return sorted({int(t) for t in v if 1 <= int(t) <= 99})
+
+    @field_validator("track_isrcs", mode="after")
+    @classmethod
+    def _validate_track_isrcs(cls, v: Dict[int, str]) -> Dict[int, str]:
+        cleaned: Dict[int, str] = {}
+        for k, val in v.items():
+            t_num = int(k)
+            code = str(val or "").strip().upper()
+            if 1 <= t_num <= 99 and code:
+                cleaned[t_num] = code
+        return cleaned
 
 
 @dataclass(frozen=True)

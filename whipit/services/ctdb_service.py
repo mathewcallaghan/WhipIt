@@ -18,7 +18,12 @@ from whipit.net.ctdb import (
     download_parity_payload,
     query_ctdb_metadata,
 )
-from whipit.repair.ctdb import CTDBRepairOutcome, repair_staged_flacs
+from whipit.repair.ctdb import (
+    CD_SAMPLES_PER_FRAME,
+    CTDB_MARGIN_SAMPLES,
+    CTDBRepairOutcome,
+    repair_staged_flacs,
+)
 from whipit.ripping.raw import RAW_WARNING_TAG
 from whipit.ripping.whipper import CTDBRepairEvent
 from whipit.ui.base import LogLevel, UserInteractionPort
@@ -88,6 +93,29 @@ def _restore_from_raw(raw_map: Dict[str, Path], stage_flac: Path, targets: Optio
                 logger.warning("Failed restoring raw backup %s -> %s: %s", src, dst, exc)
 
 
+def _build_fallback_offsets(drive_offset: int, is_raw_rescue: bool) -> List[int]:
+    """Builds a deduplicated, magnitude-sorted fallback sample offset grid within CTDB margins."""
+    raw_candidates: List[int] = [0, drive_offset, -drive_offset]
+    # Tier 2: CD frame boundaries (1 to 4 frames; 1 frame = 588 stereo samples)
+    for mult in (1, 2, 3, 4):
+        frame_off = mult * CD_SAMPLES_PER_FRAME
+        raw_candidates.extend((frame_off, -frame_off))
+    # Tier 3: Common hardware drive read offsets
+    raw_candidates.extend((667, -54, 102, -102, 30, -30, 6, -6, 12, -12))
+    # Tier 4: Fine-grain step search for raw rescue extractions
+    if is_raw_rescue:
+        raw_candidates.extend(range(-300, 301, 6))
+
+    seen: set[int] = set()
+    offsets: List[int] = []
+    for off in raw_candidates:
+        if off not in seen and abs(off) < CTDB_MARGIN_SAMPLES:
+            seen.add(off)
+            offsets.append(off)
+    offsets.sort(key=abs)
+    return offsets
+
+
 class CTDBService:
     """Coordinates CTDB metadata lookup, parity download, sector repair, and raw rollback."""
 
@@ -103,6 +131,7 @@ class CTDBService:
         fallback_offsets: Sequence[int] = (),
         ui: Optional[UserInteractionPort] = None,
         cancel_event: Optional[threading.Event] = None,
+        is_raw_rescue: Optional[bool] = None,
     ) -> CTDBServiceResult:
         if not enabled:
             return CTDBServiceResult(attempted=False)
@@ -111,10 +140,12 @@ class CTDBService:
         if accuraterip_summary == "All tracks accurately ripped":
             return CTDBServiceResult(attempted=False)
         if missing_tracks:
+            logger.info("[CTDB] Skipping sector repair: partial rip has missing tracks %s.", list(missing_tracks))
             if ui:
                 ui.on_log(LogLevel.INFO, "[CTDB] Skipping sector repair: partial rip has missing tracks.")
             return CTDBServiceResult(attempted=False)
         if toc is None:
+            logger.info("[CTDB] Skipping sector repair: CD TOC offsets unavailable.")
             if ui:
                 ui.on_log(LogLevel.INFO, "[CTDB] Skipping sector repair: CD TOC offsets unavailable.")
             return CTDBServiceResult(attempted=False)
@@ -129,16 +160,19 @@ class CTDBService:
                 error_message=f"Expected {expected_tracks} audio FLACs, found {len(staged_flacs)}",
             )
 
+        tocid = compute_ctdb_tocid(toc)
         if ui:
             mismatch_note = f" (mismatched tracks: {list(mismatched_tracks)})" if mismatched_tracks else ""
             ui.on_log(LogLevel.INFO, f"[CTDB] Querying CUETools Database for sector parity{mismatch_note}...")
 
         try:
             entries = query_ctdb_metadata(toc, timeout=10.0, cancel_event=cancel_event)
-            logger.debug(
-                "[CTDB] Lookup returned %d entry/entries (high_confidence=%d)",
+            high_conf_count = sum(1 for e in entries if e.confidence >= 2)
+            logger.info(
+                "[CTDB] Querying CUETools Database for TOCID '%s'... Found %d entry/entries (high_confidence=%d).",
+                tocid,
                 len(entries),
-                sum(1 for e in entries if e.confidence >= 2),
+                high_conf_count,
             )
         except NetworkTransientError as exc:
             msg = f"[CTDB] Network query timed out or failed: {exc}"
@@ -161,40 +195,44 @@ class CTDBService:
 
         high_conf_entries = [e for e in entries if e.confidence >= 2]
         if not high_conf_entries:
+            logger.info("[CTDB] No multi-submission CTDB parity record (confidence >= 2) available.")
             if ui:
                 ui.on_log(LogLevel.INFO, "[CTDB] No multi-submission CTDB parity record (confidence >= 2) available.")
             return CTDBServiceResult(attempted=True, error_message="No CTDB entry with confidence >= 2.")
 
-        tocid = compute_ctdb_tocid(toc)
-        entries_with_parity: List[Tuple[CTDBEntry, Optional[Path]]] = []
-        for entry in high_conf_entries:
+        def _load_parity(entry: CTDBEntry) -> Optional[Path]:
             if cancel_event and cancel_event.is_set():
-                return CTDBServiceResult(attempted=True, cancelled=True)
-            parity_path: Optional[Path] = None
-            if entry.can_repair and entry.hasparity:
-                try:
-                    parity_path = download_parity_payload(
-                        url=entry.hasparity,
-                        tocid=tocid,
-                        entry_crc32=entry.crc32,
-                        expected_npar=entry.npar,
-                        expected_syndrome=entry.syndrome,
-                        expected_stride=entry.stride,
-                        cancel_event=cancel_event,
-                    )
-                    logger.debug(
-                        "[CTDB] Entry %s: parity_cached=%s npar=%d conf=%d",
-                        entry.entry_id,
-                        bool(parity_path and parity_path.exists()),
-                        entry.npar,
-                        entry.confidence,
-                    )
-                except NetworkTransientError as exc:
-                    if ui:
-                        ui.on_log(LogLevel.WARN, f"[CTDB] Parity download failed for entry {entry.entry_id}: {exc}")
-                except Exception as exc:
-                    logger.debug("[CTDB] Parity fetch error for entry %s: %s", entry.entry_id, exc)
-            entries_with_parity.append((entry, parity_path))
+                return None
+            if not (entry.can_repair and entry.hasparity):
+                return None
+            try:
+                parity_path = download_parity_payload(
+                    url=entry.hasparity,
+                    tocid=tocid,
+                    entry_crc32=entry.crc32,
+                    expected_npar=entry.npar,
+                    expected_syndrome=entry.syndrome,
+                    expected_stride=entry.stride,
+                    cancel_event=cancel_event,
+                )
+                logger.debug(
+                    "[CTDB] Entry %s: parity_cached=%s npar=%d conf=%d",
+                    entry.entry_id,
+                    bool(parity_path and parity_path.exists()),
+                    entry.npar,
+                    entry.confidence,
+                )
+                return parity_path
+            except NetworkTransientError as exc:
+                if ui:
+                    ui.on_log(LogLevel.WARN, f"[CTDB] Parity download failed for entry {entry.entry_id}: {exc}")
+            except Exception as exc:
+                logger.debug("[CTDB] Parity fetch error for entry %s: %s", entry.entry_id, exc)
+            return None
+
+        entries_with_parity: List[Tuple[CTDBEntry, Optional[Path]]] = [
+            (entry, None) for entry in high_conf_entries
+        ]
 
         if cancel_event and cancel_event.is_set():
             return CTDBServiceResult(attempted=True, cancelled=True)
@@ -206,12 +244,36 @@ class CTDBService:
             if exported:
                 saved_tags[f] = exported
 
+        raw_warning_files = [
+            p for p in staged_flacs if read_flac_tag(p, "WARNING") == RAW_WARNING_TAG
+        ]
+        eff_is_raw = (
+            is_raw_rescue
+            if is_raw_rescue is not None
+            else (
+                bool(raw_warning_files)
+                or "raw sector recovery" in (accuraterip_summary or "").lower()
+            )
+        )
+        eff_drive_offset = next((off for off in fallback_offsets if off != 0), 0)
+        expanded_fb: List[int] = []
+        seen_fb: set[int] = set()
+        for off in fallback_offsets:
+            if off not in seen_fb and abs(off) < CTDB_MARGIN_SAMPLES:
+                seen_fb.add(off)
+                expanded_fb.append(off)
+        for off in _build_fallback_offsets(eff_drive_offset, eff_is_raw):
+            if off not in seen_fb:
+                seen_fb.add(off)
+                expanded_fb.append(off)
+
         outcome: CTDBRepairOutcome = repair_staged_flacs(
             staged_flacs,
             toc,
             entries_with_parity,
             cancel_event=cancel_event,
-            fallback_offsets=fallback_offsets,
+            fallback_offsets=expanded_fb,
+            parity_loader=_load_parity,
         )
 
         if cancel_event and cancel_event.is_set():
@@ -221,6 +283,7 @@ class CTDBService:
         if not outcome.success:
             _restore_from_raw(raw_map, stage_flac)
             reason = outcome.error_message or "Unable to verify or repair disc."
+            logger.warning("[CTDB] Repair failed (repaired=False, sectors_fixed=0): %s", reason)
             if ui:
                 ui.on_log(LogLevel.WARN, f"[CTDB] Repair failed: {reason}")
                 ui.on_whipper_event(
@@ -245,13 +308,13 @@ class CTDBService:
                         "CTDB_REPAIRED_SECTORS": str(outcome.sectors_fixed),
                     },
                 )
-            for staged_path in staged_flacs:
-                if read_flac_tag(staged_path, "WARNING") == RAW_WARNING_TAG:
-                    remove_flac_tags(staged_path, ["WARNING"])
+            for staged_path in raw_warning_files:
+                remove_flac_tags(staged_path, ["WARNING"])
 
             if not verify_flac_integrity(outcome.modified_files):
                 _restore_from_raw(raw_map, stage_flac, targets=outcome.modified_files)
                 err_msg = "Post-repair FLAC integrity check failed; restored original extraction."
+                logger.warning("[CTDB] Repair failed (rolled back): %s", err_msg)
                 if ui:
                     ui.on_log(LogLevel.WARN, f"[CTDB] Repair failed: {err_msg}")
                     ui.on_whipper_event(
@@ -264,6 +327,22 @@ class CTDBService:
                     )
                 return CTDBServiceResult(attempted=True, error_message=err_msg)
 
+            crc_note = (
+                f", post_repair_crc32={outcome.post_repair_crc32:08X}"
+                if outcome.post_repair_crc32 is not None
+                else ""
+            )
+            logger.info(
+                "[CTDB] Sector Repair Required: Detected %d damaged sector(s) across track(s) %s. "
+                "Applying Reed-Solomon parity syndrome... SUCCESS "
+                "(repaired=True, sectors_fixed=%d, samples_fixed=%d%s, confidence=%s).",
+                outcome.sectors_fixed,
+                outcome.repaired_tracks,
+                outcome.sectors_fixed,
+                outcome.samples_fixed,
+                crc_note,
+                outcome.confidence,
+            )
             msg = (
                 f"[CTDB] Repaired {outcome.sectors_fixed} sector(s) ({outcome.samples_fixed} samples) "
                 f"across track(s) {outcome.repaired_tracks} (Bit-Perfect, confidence={outcome.confidence})."
@@ -294,9 +373,18 @@ class CTDBService:
                 confidence=outcome.confidence,
             )
 
-        for staged_path in staged_flacs:
-            if read_flac_tag(staged_path, "WARNING") == RAW_WARNING_TAG:
-                remove_flac_tags(staged_path, ["WARNING"])
+        for staged_path in raw_warning_files:
+            remove_flac_tags(staged_path, ["WARNING"])
+        crc_note = (
+            f", DB match CRC32={outcome.matched_crc32:08X}"
+            if outcome.matched_crc32 is not None
+            else ""
+        )
+        logger.info(
+            "[CTDB] Verification Result: BIT-PERFECT (confidence=%s%s, repaired=False, sectors_fixed=0).",
+            outcome.confidence,
+            crc_note,
+        )
         msg = f"[CTDB] Audio verified bit-perfect against CTDB (confidence={outcome.confidence})."
         if ui:
             ui.on_log(LogLevel.OK, msg)

@@ -214,6 +214,14 @@ class ReleaseDetails:
     total_discs: Optional[int] = None
     artist: Optional[str] = None
     title: Optional[str] = None
+    source_provider: Optional[str] = None
+    label: Optional[str] = None
+    cat_no: Optional[str] = None
+    barcode: Optional[str] = None
+    matrix_info: Optional[str] = None
+    discogs_release_id: Optional[str] = None
+    discogs_artist_id: Optional[str] = None
+    artwork_url: Optional[str] = None
 
 
 def find_cover_art(directory: Path) -> Optional[Path]:
@@ -612,7 +620,7 @@ def fetch_release_details(
         return ReleaseDetails()
     mbid = mbid.strip().lower()
 
-    url = f"https://musicbrainz.org/ws/2/release/{mbid}?inc=recordings+url-rels+release-groups+discids&fmt=json"
+    url = f"https://musicbrainz.org/ws/2/release/{mbid}?inc=recordings+url-rels+release-groups+discids+labels+isrcs&fmt=json"
     req_headers = {
         "User-Agent": f"WhipIt/{__version__} (https://github.com/mathewcallaghan/WhipIt)",
         "Accept": "application/json",
@@ -755,7 +763,11 @@ def fetch_release_details(
                                 t_dur = f"{m:02d}:{s:02d}" if h == 0 else f"{h}:{m:02d}:{s:02d}"
                             except (TypeError, ValueError):
                                 t_dur = None
-                        tracks.append(TrackInfo(number=t_num, title=t_title, artist=t_artist, duration=t_dur))
+                        isrcs = rec.get("isrcs") if isinstance(rec, dict) and isinstance(rec.get("isrcs"), list) else []
+                        t_isrc = str(isrcs[0]).strip().upper() if isrcs else None
+                        tracks.append(
+                            TrackInfo(number=t_num, title=t_title, artist=t_artist, duration=t_dur, isrc=t_isrc)
+                        )
 
             for rel in (data.get("relations") or []):
                 if not isinstance(rel, dict):
@@ -769,9 +781,30 @@ def fetch_release_details(
         except Exception:
             pass
 
+    rel_label: Optional[str] = None
+    rel_cat_no: Optional[str] = None
+    rel_barcode: Optional[str] = barcode
+    discogs_rel_id: Optional[str] = None
+    if data and isinstance(data, dict):
+        if data.get("barcode"):
+            rel_barcode = str(data.get("barcode") or "").strip() or rel_barcode
+        for li in data.get("label-info") or []:
+            if not isinstance(li, dict):
+                continue
+            if not rel_cat_no and li.get("catalog-number"):
+                rel_cat_no = str(li["catalog-number"]).strip() or None
+            lbl_obj = li.get("label")
+            if not rel_label and isinstance(lbl_obj, dict) and lbl_obj.get("name"):
+                rel_label = str(lbl_obj["name"]).strip() or None
+
+    if discogs_url:
+        m_dg = re.search(r"discogs\.com/(?:[^/]+/)?release/(\d+)", discogs_url, re.IGNORECASE)
+        if m_dg:
+            discogs_rel_id = m_dg.group(1)
+
     if not discogs_url:
-        if barcode and re.match(r"^\d+$", barcode):
-            discogs_url = f"https://www.discogs.com/search/?q={urllib.parse.quote_plus(barcode)}&type=release"
+        if rel_barcode and re.match(r"^\d+$", rel_barcode):
+            discogs_url = f"https://www.discogs.com/search/?q={urllib.parse.quote_plus(rel_barcode)}&type=release"
         elif artist and title and artist != "Unknown Artist":
             query = f"{artist} {title}"
             discogs_url = f"https://www.discogs.com/search/?q={urllib.parse.quote_plus(query)}&type=release"
@@ -783,6 +816,11 @@ def fetch_release_details(
         total_discs=total_discs,
         artist=rel_artist,
         title=rel_title,
+        source_provider="musicbrainz",
+        label=rel_label,
+        cat_no=rel_cat_no,
+        barcode=rel_barcode,
+        discogs_release_id=discogs_rel_id,
     )
 
 

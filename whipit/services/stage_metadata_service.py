@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 import os
 import re
 import shutil
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, ClassVar, Dict, FrozenSet, List, Optional, Set, Tuple
 
@@ -23,8 +25,12 @@ from whipit.audio.metadata import (
     fetch_cover_art_from_caa,
     find_cover_art,
 )
+from whipit.config import load_preferences
+from whipit.metadata.cache import read_cached_json
+from whipit.metadata.providers import DiscogsProvider, extract_discogs_artwork_url
 from whipit.models import AlbumMetadata, CandidateStagingResult, require_within_root
 from whipit.naming import format_track_filename, sanitize_filename, truncate_to_bytes
+from whipit.net import fetch_bounded
 from whipit.ui.base import LogLevel, UserInteractionPort
 
 logger = logging.getLogger(__name__)
@@ -46,6 +52,10 @@ def _ascii_int(s: Optional[str], max_digits: int = 4) -> Optional[int]:
 
 def _literal_repl(rep: str) -> Callable[[re.Match[str]], str]:
     return lambda _match: rep
+
+
+def _prefixed_quoted_repl(val: str) -> Callable[[re.Match[str]], str]:
+    return lambda match: f'{match.group(1)}"{val}"' 
 
 
 RELEASE_GROUPING_TAGS_TO_CLEAR = (
@@ -156,6 +166,7 @@ class StageMetadataService:
 
         renamed_mapping: List[Tuple[int, str, Path]] = []
         old_to_new_names: Dict[str, str] = {}
+        track_artists_by_num: Dict[int, str] = {}
 
         for f in flacs:
             tn_tag = fn_read(f, "TRACKNUMBER") or "1"
@@ -172,6 +183,8 @@ class StageMetadataService:
                 track_artist = meta.artist
             else:
                 track_artist = existing_track_artist or "Unknown Artist"
+
+            track_artists_by_num[t_num] = track_artist
 
             if apply_tags:
                 tags: Dict[str, str] = {}
@@ -198,6 +211,21 @@ class StageMetadataService:
                     tags["TOTALDISCS"] = str(meta.total_discs)
                 if not pre_ignored and t_num in pre_tracks:
                     tags["PRE_EMPHASIS"] = "1"
+                if getattr(meta, "source_provider", None):
+                    tags["METADATA_SOURCE"] = str(meta.source_provider).strip()
+                if getattr(meta, "barcode", None):
+                    tags["BARCODE"] = re.sub(r"[\x00-\x1f\x7f]+", " ", str(meta.barcode)).strip()
+                if getattr(meta, "cat_no", None):
+                    tags["CATALOGNUMBER"] = re.sub(r"[\x00-\x1f\x7f]+", " ", str(meta.cat_no)).strip()
+                if getattr(meta, "label", None):
+                    tags["LABEL"] = re.sub(r"[\x00-\x1f\x7f]+", " ", str(meta.label)).strip()
+                if getattr(meta, "discogs_release_id", None):
+                    tags["DISCOGS_RELEASE_ID"] = str(meta.discogs_release_id).strip()
+                if getattr(meta, "discogs_artist_id", None):
+                    tags["DISCOGS_ARTIST_ID"] = str(meta.discogs_artist_id).strip()
+                t_isrc = (getattr(meta, "track_isrcs", None) or {}).get(t_num)
+                if t_isrc:
+                    tags["ISRC"] = str(t_isrc).strip().upper()
 
                 tags_to_remove: List[str] = []
                 if "ALBUMARTIST" in tags and fn_read(f, "ALBUM ARTIST"):
@@ -254,16 +282,84 @@ class StageMetadataService:
             else:
                 renamed_mapping.append((t_num, track_title, f))
 
-        self.normalize_sidecar_filenames(stage_flac)
+        canonical_stem = self._get_canonical_album_stem(meta)
+        logger.info(
+            "Normalizing staged metadata for candidate: %s",
+            canonical_stem or f"{meta.artist} - {meta.album}",
+        )
+        if old_to_new_names:
+            logger.debug(
+                "Renamed %d audio track(s) to pattern 'NN. Artist - Title.flac'",
+                len(old_to_new_names),
+            )
+        renamed_sidecars = self.normalize_sidecar_filenames(stage_flac, meta=meta)
         self.update_cue_sheet_metadata(stage_flac, meta, old_to_new_names, renamed_mapping)
+        self.update_m3u_playlist(stage_flac, meta, renamed_mapping, track_artists=track_artists_by_num)
+        self.update_toc_metadata(stage_flac, meta)
+        self.append_log_audit_footer(stage_flac, meta, renamed_sidecars=renamed_sidecars)
 
     SIDECAR_EXTENSIONS: ClassVar[FrozenSet[str]] = frozenset({".cue", ".log", ".toc", ".m3u", ".m3u8"})
+    LOG_AUDIT_MARKER: ClassVar[str] = "[WhipIt Metadata Staging Audit]"
 
-    def normalize_sidecar_filenames(self, stage_flac: Path) -> None:
-        """Sanitizes sidecar filenames (.cue, .log, .toc, .m3u) for cross-platform and SMB compatibility."""
+    def _get_canonical_album_stem(self, meta: Optional[AlbumMetadata], max_bytes: int = 240) -> str:
+        """Generates a sanitized 'Artist - Album' or 'Album' stem for sidecar files."""
+        if meta is None:
+            return ""
         wf = _wf()
         fn_sanitize = getattr(wf, "sanitize_filename", sanitize_filename)
-        for p in list(stage_flac.iterdir()):
+
+        artist = (meta.artist or "").strip()
+        album = (meta.album or "").strip()
+        has_artist = bool(artist and artist != "Unknown Artist")
+        has_album = bool(album and album != "Unknown Album")
+        if has_artist and has_album:
+            raw_stem = f"{artist} - {album}"
+        elif has_album:
+            raw_stem = album
+        elif has_artist:
+            raw_stem = artist
+        else:
+            return ""
+        return fn_sanitize(raw_stem, max_bytes=max_bytes)
+
+    @staticmethod
+    def _is_fallback_sidecar_stem(stem: str, meta: Optional[AlbumMetadata] = None) -> bool:
+        """Returns True when a sidecar stem is an unresolved placeholder or raw disc-ID fallback."""
+        clean = stem.strip()
+        low = clean.lower()
+        if not clean:
+            return True
+        if low in ("unknown", "unknown artist", "unknown album", "raw_recovery"):
+            return True
+        if low.startswith(("unknown artist -", "unknown artist_", "unknown album -")):
+            return True
+        if "(whipit partial stub)" in low:
+            return False
+        if low.endswith(" - unknown album"):
+            return True
+        lookup_url = getattr(meta, "musicbrainz_lookup_url", None) if meta is not None else None
+        if lookup_url:
+            try:
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(str(lookup_url)).query)
+                disc_id = (qs.get("id") or [""])[0].strip()
+                if disc_id and clean == disc_id:
+                    return True
+            except ValueError:
+                pass
+        return False
+
+    def normalize_sidecar_filenames(
+        self,
+        stage_flac: Path,
+        meta: Optional[AlbumMetadata] = None,
+    ) -> Dict[str, str]:
+        """Sanitizes sidecar filenames and renames fallback stems to match resolved candidate metadata."""
+        wf = _wf()
+        fn_sanitize = getattr(wf, "sanitize_filename", sanitize_filename)
+        canonical_stem = self._get_canonical_album_stem(meta)
+        renamed: Dict[str, str] = {}
+
+        for p in sorted(stage_flac.iterdir()):
             if not p.is_file():
                 continue
             ext = p.suffix.lower()
@@ -273,7 +369,10 @@ class StageMetadataService:
                 continue
 
             max_stem = 255 - len(ext.encode("utf-8"))
-            safe_stem = fn_sanitize(p.stem, max_bytes=max_stem)
+            if canonical_stem and self._is_fallback_sidecar_stem(p.stem, meta):
+                safe_stem = truncate_to_bytes(canonical_stem, max_bytes=max_stem)
+            else:
+                safe_stem = fn_sanitize(p.stem, max_bytes=max_stem)
             new_name = f"{safe_stem}{ext}"
             new_path = p.parent / new_name
 
@@ -285,7 +384,14 @@ class StageMetadataService:
                         b_stem = truncate_to_bytes(safe_stem, max_bytes=max_stem - len(tag.encode("utf-8")))
                         new_path = p.parent / f"{b_stem}{tag}{ext}"
                         counter += 1
+                old_name = p.name
                 p.rename(new_path)
+                renamed[old_name] = new_path.name
+
+        if renamed:
+            details = "\n".join(f"  - '{old}' -> '{new}'" for old, new in renamed.items())
+            logger.info("Sidecar files renamed:\n%s", details)
+        return renamed
 
     def update_cue_sheet_metadata(
         self,
@@ -314,20 +420,31 @@ class StageMetadataService:
                     content,
                     flags=re.IGNORECASE,
                 )
+            header_split = re.split(
+                r"(?=^\s*(?:FILE|TRACK)\b)",
+                content,
+                maxsplit=1,
+                flags=re.MULTILINE | re.IGNORECASE,
+            )
+            header = header_split[0]
+            body = header_split[1] if len(header_split) > 1 else ""
             if meta.artist and meta.artist != "Unknown Artist":
-                content = re.sub(
+                header = re.sub(
                     r'^PERFORMER\s+"(?:\\.|[^"\\])*"',
                     _literal_repl(f'PERFORMER "{fn_esc(meta.artist)}"'),
-                    content,
+                    header,
+                    count=1,
                     flags=re.MULTILINE,
                 )
             if meta.album and meta.album != "Unknown Album":
-                content = re.sub(
+                header = re.sub(
                     r'^TITLE\s+"(?:\\.|[^"\\])*"',
                     _literal_repl(f'TITLE "{fn_esc(meta.album)}"'),
-                    content,
+                    header,
+                    count=1,
                     flags=re.MULTILINE,
                 )
+            content = header + body
             if meta.disc_number is not None:
                 if re.search(r"^REM\s+DISCNUMBER\s+\d+", content, flags=re.MULTILINE | re.IGNORECASE):
                     content = re.sub(
@@ -348,6 +465,25 @@ class StageMetadataService:
                     )
                 else:
                     content = f"REM TOTALDISCS {meta.total_discs}\n" + content
+            raw_bc = re.sub(r"\D+", "", str(getattr(meta, "barcode", None) or ""))
+            if len(raw_bc) == 13 and not re.search(r"^CATALOG\s+\d+", content, flags=re.MULTILINE | re.IGNORECASE):
+                content = f"CATALOG {raw_bc}\n" + content
+            track_isrcs = getattr(meta, "track_isrcs", None) or {}
+            for t_num, isrc_val in sorted(track_isrcs.items()):
+                clean_isrc = str(isrc_val or "").strip().upper()
+                if not re.fullmatch(r"[A-Z0-9]{12}", clean_isrc):
+                    continue
+                isrc_block_re = rf"(TRACK\s+0*{t_num}\s+AUDIO(?:\s*\n\s*(?!(?:TRACK|FILE)\b)[^\n]+)*)"
+
+                def _ensure_isrc_line(m: re.Match[str], code: str = clean_isrc) -> str:
+                    block = m.group(1)
+                    if re.search(r"^\s*ISRC\b", block, flags=re.MULTILINE | re.IGNORECASE):
+                        return block
+                    lines = block.splitlines()
+                    lines.insert(1, f"    ISRC {code}")
+                    return "\n".join(lines)
+
+                content = re.sub(isrc_block_re, _ensure_isrc_line, content, flags=re.IGNORECASE)
             if getattr(meta, "custom_track_artists", None):
                 for t_num, t_art in meta.custom_track_artists.items():
                     if t_art:
@@ -410,9 +546,265 @@ class StageMetadataService:
                         return "\n".join(lines)
 
                     content = re.sub(pe_block_re, _ensure_pre_flag, content, flags=re.IGNORECASE)
+
+            custom_titles = meta.custom_track_titles or {}
+            for t_num, t_title, _ in tracks:
+                eff_title = (custom_titles.get(t_num) or t_title or "").strip()
+                if not eff_title:
+                    continue
+                is_synthetic_fallback = t_num not in custom_titles and eff_title == f"Track {t_num}"
+                esc_title = fn_esc(eff_title)
+                title_block_re = rf"(TRACK\s+0*{t_num}\s+AUDIO(?:\s*\n\s*(?!(?:TRACK|FILE)\b)[^\n]+)*)"
+
+                def _repl_track_title(
+                    m: re.Match[str],
+                    title_esc: str = esc_title,
+                    skip_if_present: bool = is_synthetic_fallback,
+                ) -> str:
+                    block = m.group(1)
+                    if re.search(r'^\s*TITLE\s+"(?:\\.|[^"\\])*"', block, flags=re.MULTILINE):
+                        if skip_if_present:
+                            return block
+                        return re.sub(
+                            r'^(\s*)TITLE\s+"(?:\\.|[^"\\])*"',
+                            lambda tm, t_esc=title_esc: f'{tm.group(1)}TITLE "{t_esc}"',
+                            block,
+                            count=1,
+                            flags=re.MULTILINE,
+                        )
+                    lines = block.splitlines()
+                    lines.insert(1, f'    TITLE "{title_esc}"')
+                    return "\n".join(lines)
+
+                content = re.sub(title_block_re, _repl_track_title, content, flags=re.IGNORECASE)
+
             cue_path.write_text(content, encoding="utf-8")
+            logger.info(
+                "Synchronized CUE sheet directives and track titles in '%s'",
+                cue_path.name,
+            )
         except Exception as exc:
             logger.warning("Could not update CUE sheet with custom metadata: %s", exc)
+
+    def update_m3u_playlist(
+        self,
+        stage_flac: Path,
+        meta: AlbumMetadata,
+        tracks: List[Tuple[int, str, Path]],
+        track_artists: Optional[Dict[int, str]] = None,
+    ) -> Optional[Path]:
+        """Regenerates existing M3U/M3U8 playlists in UTF-8 #EXTM3U format with updated track metadata."""
+        existing = sorted(
+            p for p in stage_flac.iterdir()
+            if p.is_file() and p.suffix.lower() in (".m3u", ".m3u8")
+        )
+        if not existing or not tracks:
+            return None
+
+        wf = _wf()
+        fn_dur = getattr(wf, "get_flac_duration_seconds", val_flac.get_flac_duration_seconds)
+        canonical_stem = self._get_canonical_album_stem(meta)
+        if canonical_stem and any(
+            self._is_fallback_sidecar_stem(p.stem, meta) or p.stem == canonical_stem
+            for p in existing
+        ):
+            target_path = stage_flac / f"{truncate_to_bytes(canonical_stem, max_bytes=251)}.m3u"
+        else:
+            target_path = existing[0]
+
+        lines: List[str] = ["#EXTM3U"]
+        for t_num, t_title, t_path in sorted(tracks, key=lambda item: item[0]):
+            dur = fn_dur(t_path) if t_path.is_file() else None
+            dur_sec = int(round(dur)) if (dur is not None and dur >= 0) else -1
+            t_art = (
+                (track_artists or {}).get(t_num)
+                or (meta.custom_track_artists or {}).get(t_num)
+                or meta.artist
+                or "Unknown Artist"
+            )
+            clean_art = re.sub(r"[\r\n]+", " ", str(t_art)).strip()
+            clean_tit = re.sub(r"[\r\n]+", " ", str(t_title)).strip()
+            lines.append(f"#EXTINF:{dur_sec},{clean_art} - {clean_tit}")
+            lines.append(t_path.name)
+
+        tmp = target_path.with_suffix(f".tmp.{os.getpid()}")
+        try:
+            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.replace(tmp, target_path)
+        except OSError as exc:
+            tmp.unlink(missing_ok=True)
+            logger.warning("Could not regenerate M3U playlist %s: %s", target_path.name, exc)
+            return None
+
+        for old_p in existing:
+            if old_p != target_path and (
+                self._is_fallback_sidecar_stem(old_p.stem, meta)
+                or (canonical_stem and old_p.stem == canonical_stem)
+            ):
+                old_p.unlink(missing_ok=True)
+
+        logger.info("Regenerated M3U playlist '%s' with updated track metadata.", target_path.name)
+        return target_path
+
+    def update_toc_metadata(self, stage_flac: Path, meta: AlbumMetadata) -> None:
+        """Updates top-level disc CD_TEXT TITLE/PERFORMER fields inside .toc files without altering track geometry."""
+        has_artist = bool(meta.artist and meta.artist != "Unknown Artist")
+        has_album = bool(meta.album and meta.album != "Unknown Album")
+        if not has_artist and not has_album:
+            return
+
+        wf = _wf()
+        fn_esc = getattr(wf, "_cue_escape", _cue_escape)
+        toc_files = sorted(
+            p for p in stage_flac.iterdir()
+            if p.is_file() and p.suffix.lower() == ".toc"
+        )
+        for toc_path in toc_files:
+            try:
+                raw_lines = toc_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                out_lines: List[str] = []
+                in_tracks = False
+                in_cd_text = False
+                awaiting_open = False
+                depth = 0
+                modified = False
+
+                for raw_line in raw_lines:
+                    stripped = raw_line.strip()
+                    if not in_tracks and re.match(r"^TRACK\s+\S+", stripped, re.IGNORECASE):
+                        in_tracks = True
+
+                    if in_tracks:
+                        out_lines.append(raw_line)
+                        continue
+
+                    if not stripped.startswith("//"):
+                        if not in_cd_text and re.search(r"\bCD_TEXT\b", stripped, re.IGNORECASE):
+                            in_cd_text = True
+                            awaiting_open = True
+
+                        if in_cd_text and depth > 0:
+                            if has_artist and re.match(r'^\s*PERFORMER\s+"(?:\\.|[^"\\])*"', raw_line, re.IGNORECASE):
+                                esc_art = fn_esc(meta.artist)
+                                new_line = re.sub(
+                                    r'^(\s*PERFORMER\s+)"(?:\\.|[^"\\])*"',
+                                    _prefixed_quoted_repl(esc_art),
+                                    raw_line,
+                                    count=1,
+                                    flags=re.IGNORECASE,
+                                )
+                                if new_line != raw_line:
+                                    raw_line = new_line
+                                    modified = True
+                            elif has_album and re.match(r'^\s*TITLE\s+"(?:\\.|[^"\\])*"', raw_line, re.IGNORECASE):
+                                esc_alb = fn_esc(meta.album)
+                                new_line = re.sub(
+                                    r'^(\s*TITLE\s+)"(?:\\.|[^"\\])*"',
+                                    _prefixed_quoted_repl(esc_alb),
+                                    raw_line,
+                                    count=1,
+                                    flags=re.IGNORECASE,
+                                )
+                                if new_line != raw_line:
+                                    raw_line = new_line
+                                    modified = True
+
+                        if in_cd_text:
+                            in_q = False
+                            esc = False
+                            for idx_ch, ch in enumerate(raw_line):
+                                if esc:
+                                    esc = False
+                                    continue
+                                if ch == "\\":
+                                    esc = True
+                                    continue
+                                if ch == '"':
+                                    in_q = not in_q
+                                    continue
+                                if in_q:
+                                    continue
+                                if ch == "/" and idx_ch + 1 < len(raw_line) and raw_line[idx_ch + 1] == "/":
+                                    break
+                                if ch == "{":
+                                    depth += 1
+                                    awaiting_open = False
+                                elif ch == "}" and depth > 0:
+                                    depth -= 1
+                                    if depth == 0 and not awaiting_open:
+                                        in_cd_text = False
+                                        break
+
+                    out_lines.append(raw_line)
+
+                if modified:
+                    toc_path.write_text("".join(out_lines), encoding="utf-8")
+                    logger.info("Synchronized top-level CD_TEXT metadata in '%s'", toc_path.name)
+            except OSError as exc:
+                logger.warning("Could not update TOC metadata in %s: %s", toc_path.name, exc)
+
+    def append_log_audit_footer(
+        self,
+        stage_flac: Path,
+        meta: AlbumMetadata,
+        renamed_sidecars: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Appends an idempotent metadata audit footer to the staged rip .log without altering raw whipper output."""
+        if not self._get_canonical_album_stem(meta):
+            return
+
+        wf = _wf()
+        fn_log = getattr(wf, "find_whipper_log", ri_reports.find_whipper_log)
+        log_path = fn_log(stage_flac)
+        if not log_path or not log_path.is_file() or log_path.name == "whipper_exec.log":
+            return
+
+        try:
+            content = log_path.read_text(encoding="utf-8", errors="replace")
+            if self.LOG_AUDIT_MARKER in content:
+                return
+
+            provider_labels = {
+                "musicbrainz": "MusicBrainz",
+                "discogs": "Discogs",
+                "cdtext": "CD-TEXT",
+                "acoustid": "AcoustID",
+            }
+            prov_key = str(getattr(meta, "source_provider", None) or "").strip().lower()
+            prov_label = provider_labels.get(prov_key, prov_key.upper() if prov_key else "Resolved Metadata")
+            id_parts: List[str] = []
+            if getattr(meta, "barcode", None):
+                clean_bc = re.sub(r"[\r\n]+", " ", str(meta.barcode)).strip()
+                id_parts.append(f"Barcode: {clean_bc}")
+            elif getattr(meta, "cat_no", None):
+                clean_cat = re.sub(r"[\r\n]+", " ", str(meta.cat_no)).strip()
+                id_parts.append(f"Catalog: {clean_cat}")
+            if getattr(meta, "discogs_release_id", None):
+                id_parts.append(f"Discogs ID: {str(meta.discogs_release_id).strip()}")
+            elif meta.musicbrainz_id:
+                id_parts.append(f"MBID: {meta.musicbrainz_id}")
+            source_line = f"{prov_label} ({', '.join(id_parts)})" if id_parts else prov_label
+
+            sep = "-" * 79
+            ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            clean_artist = re.sub(r"[\r\n]+", " ", meta.artist or "Unknown Artist").strip()
+            clean_album = re.sub(r"[\r\n]+", " ", meta.album or "Unknown Album").strip()
+            normalized_flag = "Yes" if renamed_sidecars else "Already normalized"
+            prefix = "" if (not content or content.endswith("\n")) else "\n"
+            footer = (
+                f"{prefix}\n{sep}\n"
+                f"{self.LOG_AUDIT_MARKER}\n"
+                f"Staged At: {ts}\n"
+                f"Metadata Source: {source_line}\n"
+                f"Artist: {clean_artist}\n"
+                f"Album: {clean_album}\n"
+                f"Sidecar Files Normalized: {normalized_flag}\n"
+                f"{sep}\n"
+            )
+            log_path.write_text(content + footer, encoding="utf-8")
+            logger.debug("Appended metadata staging audit footer to '%s'", log_path.name)
+        except OSError as exc:
+            logger.warning("Could not append audit footer to %s: %s", log_path.name, exc)
 
     def resolve_and_stage_artwork(
         self,
@@ -420,6 +812,7 @@ class StageMetadataService:
         user_art: Optional[Path],
         mbid: Optional[str],
         ui: UserInteractionPort,
+        discogs_release_id: Optional[str] = None,
     ) -> Optional[Path]:
         cover_art: Optional[Path] = None
 
@@ -466,6 +859,35 @@ class StageMetadataService:
                         ui.on_log(LogLevel.INFO, f"Retrieved album cover art from Cover Art Archive: {cover_art.name}")
                     except OSError:
                         pass
+            if not cover_art and discogs_release_id:
+                art_url: Optional[str] = None
+                cached_dg = read_cached_json("discogs_release", discogs_release_id)
+                if isinstance(cached_dg, dict):
+                    art_url = extract_discogs_artwork_url(cached_dg)
+                if not art_url:
+                    prefs = load_preferences()
+                    if prefs.discogs_token:
+                        DiscogsProvider(api_token=prefs.discogs_token).fetch_by_release_id(discogs_release_id)
+                        cached_dg = read_cached_json("discogs_release", discogs_release_id)
+                        if isinstance(cached_dg, dict):
+                            art_url = extract_discogs_artwork_url(cached_dg)
+                if art_url:
+                    try:
+                        raw_img = fetch_bounded(
+                            art_url,
+                            headers={"User-Agent": "WhipIt/1.0", "Accept": "image/*"},
+                            suffixes=("discogs.com",),
+                            max_bytes=_MAX_ART_BYTES,
+                            timeout=10.0,
+                        )
+                        img_ext = _image_ext(raw_img[:16])
+                        if img_ext and len(raw_img) <= _MAX_ART_BYTES:
+                            target_art = stage_flac / f"cover{img_ext}"
+                            target_art.write_bytes(raw_img)
+                            cover_art = target_art
+                            ui.on_log(LogLevel.INFO, f"Retrieved album cover art from Discogs: {cover_art.name}")
+                    except Exception as exc:
+                        logger.debug("Discogs cover art fallback failed: %s", exc)
 
         return cover_art
 
@@ -553,6 +975,12 @@ class StageMetadataService:
             or getattr(metadata, "clear_musicbrainz_release_id", False)
             or bool(getattr(metadata, "pre_emphasis_tracks", None))
             or bool(getattr(metadata, "pre_emphasis_ignored", False))
+            or bool(getattr(metadata, "source_provider", None) not in (None, "musicbrainz"))
+            or bool(getattr(metadata, "barcode", None))
+            or bool(getattr(metadata, "cat_no", None))
+            or bool(getattr(metadata, "label", None))
+            or bool(getattr(metadata, "discogs_release_id", None))
+            or bool(getattr(metadata, "track_isrcs", None))
         )
 
         logger.debug(
@@ -603,6 +1031,7 @@ class StageMetadataService:
             user_art=user_art,
             mbid=art_mbid or metadata.musicbrainz_id,
             ui=ui,
+            discogs_release_id=getattr(metadata, "discogs_release_id", None),
         )
 
         return CandidateStagingResult(

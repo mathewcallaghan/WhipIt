@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import threading
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
@@ -34,6 +34,8 @@ CD_BYTES_PER_SAMPLE = 4  # 16-bit stereo PCM
 CD_WORDS_PER_FRAME = 1176  # 588 * 2 uint16 words
 CTDB_MARGIN_SAMPLES = CTDB_STRIDE_SAMPLES  # 5880 samples excluded at start (end also drops the remainder)
 CTDB_MARGIN_WORDS = CTDB_MARGIN_SAMPLES * 2  # 11760 uint16 words
+_PROBE_COLS_SEC = (500, 1500, 2500, 3500, 4500, 5500, 6500, 7500, 8500, 9500, 10500)
+_PROBE_COLS = (0,) + _PROBE_COLS_SEC
 
 
 def ctdb_window_samples(total_samples: int) -> int:
@@ -54,6 +56,8 @@ class CTDBRepairOutcome:
     repaired_positions: List[Tuple[int, float]] = field(default_factory=list)
     modified_files: List[Path] = field(default_factory=list)
     confidence: Optional[int] = None
+    matched_crc32: Optional[int] = None
+    post_repair_crc32: Optional[int] = None
     error_message: Optional[str] = None
 
 
@@ -397,24 +401,44 @@ def find_offset_candidates(
     syn0 = compute_syndromes(mat0, npar)
     target_syn = np.asarray(entry.syndrome, dtype=np.uint16)
 
-    probe_cols: Optional[np.ndarray] = None
-    probe_ref: Optional[np.ndarray] = None
+    probe_cols_sec: Optional[np.ndarray] = None
+    probe_ref_sec: Optional[np.ndarray] = None
     if parity_matrix is not None and parity_matrix.shape == (npar, CTDB_STRIDE_WORDS):
-        probe_cols = np.array([0, 1234, 2900, 4567, 6111, 7890, 9432, 11000], dtype=np.int64)
-        probe_ref = parity_matrix[:, probe_cols]
+        probe_cols_sec = np.array(_PROBE_COLS_SEC, dtype=np.int64)
+        probe_ref_sec = parity_matrix[:, probe_cols_sec]
 
-    def _matches(syn: np.ndarray, c0: int) -> bool:
+    def _probe_hit_count(syn: np.ndarray, c0: int) -> Tuple[bool, int]:
         if np.array_equal(syn[:, c0], target_syn):
-            return True
-        if probe_cols is not None and probe_ref is not None:
-            cols = (c0 + probe_cols) % CTDB_STRIDE_WORDS
-            matches = np.sum(np.all(syn[:, cols] == probe_ref, axis=0))
-            return bool(matches >= 2)
-        return False
+            return True, len(_PROBE_COLS_SEC)
+        if probe_cols_sec is not None and probe_ref_sec is not None:
+            cols = (c0 + probe_cols_sec) % CTDB_STRIDE_WORDS
+            return False, int(np.sum(np.all(syn[:, cols] == probe_ref_sec, axis=0)))
+        return False, 0
 
     candidates: List[int] = []
-    if _matches(syn0, 0):
-        candidates.append(0)
+    single_hits: List[int] = []
+
+    def _record(delta: int, syn: np.ndarray, c0: int) -> None:
+        direct_match, sec_hits = _probe_hit_count(syn, c0)
+        if direct_match:
+            candidates.append(delta)
+        elif sec_hits >= 2:
+            logger.debug(
+                "[CTDB] Candidate offset %d accepted via secondary probe consensus (%d/%d columns matched)",
+                delta,
+                sec_hits,
+                len(_PROBE_COLS_SEC),
+            )
+            candidates.append(delta)
+        elif sec_hits == 1 and npar >= 8:
+            logger.debug(
+                "[CTDB] Weak candidate offset %d matched 1/%d secondary probe columns",
+                delta,
+                len(_PROBE_COLS_SEC),
+            )
+            single_hits.append(delta)
+
+    _record(0, syn0, 0)
 
     exp_tbl, log_tbl = _get_tables()
 
@@ -437,8 +461,7 @@ def find_offset_candidates(
             exp_tbl,
             log_tbl,
         )
-        if _matches(syn_fwd, col0):
-            candidates.append(delta)
+        _record(delta, syn_fwd, col0)
 
     # Backward sweep: delta = -1 .. -max_shift
     syn_bwd = syn0.copy()
@@ -460,11 +483,11 @@ def find_offset_candidates(
             exp_tbl,
             log_tbl,
         )
-        if _matches(syn_bwd, col0):
-            candidates.append(delta)
+        _record(delta, syn_bwd, col0)
 
-    candidates.sort(key=abs)
-    return candidates
+    selected = candidates if candidates else single_hits
+    selected.sort(key=abs)
+    return selected
 
 
 def load_parity_matrix(parity_path: Path, npar: int) -> np.ndarray:
@@ -482,6 +505,7 @@ def _attempt_repair_with_entry_at_offset(
     offset_samples: int,
     track_spans: Sequence[Tuple[int, Path, int, int]],
     cancel_event: Optional[threading.Event] = None,
+    max_uncorrectable_cols: int = 0,
 ) -> Optional[CTDBRepairOutcome]:
     """Attempts repair for a specific (entry, offset_samples) pair; does not mutate pcm_words unless verified."""
     total_samples = len(pcm_words) // 2
@@ -490,15 +514,65 @@ def _attempt_repair_with_entry_at_offset(
 
     # Fast check: already bit-perfect at this offset?
     if compute_ctdb_crc32(pcm_words, offset_samples) == entry.crc32:
+        logger.info(
+            "[CTDB] Verification Result: BIT-PERFECT "
+            "(entry=%s, offset=%d, confidence=%d, DB match CRC32=%08X, repaired=False, sectors_fixed=0).",
+            entry.entry_id,
+            offset_samples,
+            entry.confidence,
+            entry.crc32,
+        )
         return CTDBRepairOutcome(
             success=True,
             verified=True,
             repaired=False,
             matched_offset=offset_samples,
             confidence=entry.confidence,
+            matched_crc32=entry.crc32,
         )
 
     mat = _window_to_padded_matrix(pcm_words, window_start, window_words)
+    nrows = mat.shape[0]
+    max_fix_per_col = entry.npar // 2
+
+    # Fast-fail on scattered probe columns before computing full 11,760-column syndromes
+    probe_idx = np.asarray(_PROBE_COLS, dtype=np.int64)
+    probe_syn = compute_syndromes(mat[:, probe_idx], entry.npar)
+    probe_diff = probe_syn ^ parity_matrix[:, probe_idx]
+    uncorrectable_probes = 0
+    for pos_i, col_int in enumerate(probe_idx.tolist()):
+        if cancel_event and cancel_event.is_set():
+            return None
+        if np.any(probe_diff[:, pos_i] != 0):
+            ok_probe, _ = decode_column(probe_diff[:, pos_i].tolist(), nrows=nrows, npar=entry.npar)
+            if not ok_probe:
+                uncorrectable_probes += 1
+                if uncorrectable_probes > max_uncorrectable_cols:
+                    if max_uncorrectable_cols == 0:
+                        logger.debug(
+                            "[CTDB] Fast-rejected offset %d on probe column %d "
+                            "(%d uncorrectable probe column(s); exceeded error-correction capacity)",
+                            offset_samples,
+                            col_int,
+                            uncorrectable_probes,
+                        )
+                    return CTDBRepairOutcome(
+                        success=False,
+                        error_message=(
+                            f"Sector damage exceeds CTDB parity correction limit "
+                            f"(probe column {col_int} uncorrectable; max {max_fix_per_col} errors per column, "
+                            f"npar={entry.npar})."
+                        ),
+                    )
+                if max_uncorrectable_cols == 0:
+                    logger.debug(
+                        "[CTDB] Soft-tolerated uncorrectable probe column %d at offset %d (%d/%d)",
+                        col_int,
+                        offset_samples,
+                        uncorrectable_probes,
+                        max_uncorrectable_cols,
+                    )
+
     local_syn = compute_syndromes(mat, entry.npar)
     diff_syn = local_syn ^ parity_matrix
     bad_cols = np.flatnonzero(np.any(diff_syn != 0, axis=0))
@@ -510,9 +584,6 @@ def _attempt_repair_with_entry_at_offset(
                 f"yet CRC32 does not match entry {entry.entry_id}."
             ),
         )
-
-    nrows = mat.shape[0]
-    max_fix_per_col = entry.npar // 2
     logger.debug(
         "[CTDB] Evaluating repair at offset %d: %d bad columns across %d rows (npar=%d, max_fix_per_col=%d)",
         offset_samples,
@@ -522,6 +593,7 @@ def _attempt_repair_with_entry_at_offset(
         max_fix_per_col,
     )
     pending_patches: List[Tuple[int, int]] = []  # (abs_word_idx, new_uint16_val)
+    uncorrectable_cols: List[int] = []
 
     for col in bad_cols:
         if cancel_event and cancel_event.is_set():
@@ -529,18 +601,31 @@ def _attempt_repair_with_entry_at_offset(
         col_int = int(col)
         ok, fixes = decode_column(diff_syn[:, col_int].tolist(), nrows=nrows, npar=entry.npar)
         if not ok:
+            uncorrectable_cols.append(col_int)
+            if len(uncorrectable_cols) > max_uncorrectable_cols:
+                logger.debug(
+                    "[CTDB] Column %d uncorrectable at offset %d "
+                    "(%d uncorrectable; exceeded error-correction capacity)",
+                    col_int,
+                    offset_samples,
+                    len(uncorrectable_cols),
+                )
+                return CTDBRepairOutcome(
+                    success=False,
+                    error_message=(
+                        f"Sector damage exceeds CTDB parity correction limit "
+                        f"({len(bad_cols)} damaged column(s); max {max_fix_per_col} errors per column, "
+                        f"npar={entry.npar})."
+                    ),
+                )
             logger.debug(
-                "[CTDB] Column %d uncorrectable at offset %d (exceeded error-correction capacity)",
+                "[CTDB] Soft-tolerated uncorrectable column %d at offset %d (%d/%d); continuing decode",
                 col_int,
                 offset_samples,
+                len(uncorrectable_cols),
+                max_uncorrectable_cols,
             )
-            return CTDBRepairOutcome(
-                success=False,
-                error_message=(
-                    f"Sector damage exceeds CTDB parity correction limit "
-                    f"({len(bad_cols)} damaged column(s); max {max_fix_per_col} errors per column, npar={entry.npar})."
-                ),
-            )
+            continue
         for row_idx, xor_mask in fixes:
             rel_word = row_idx * CTDB_STRIDE_WORDS + col_int
             if rel_word >= window_words:
@@ -552,6 +637,15 @@ def _attempt_repair_with_entry_at_offset(
             pending_patches.append((abs_word, int(pcm_words[abs_word]) ^ xor_mask))
 
     if not pending_patches:
+        if uncorrectable_cols:
+            return CTDBRepairOutcome(
+                success=False,
+                error_message=(
+                    f"Sector damage exceeds CTDB parity correction limit "
+                    f"({len(bad_cols)} damaged column(s); max {max_fix_per_col} errors per column, "
+                    f"npar={entry.npar})."
+                ),
+            )
         return CTDBRepairOutcome(
             success=False,
             error_message="No repairable sample differences identified from CTDB parity.",
@@ -571,6 +665,15 @@ def _attempt_repair_with_entry_at_offset(
     if repaired_crc != entry.crc32:
         for idx, old_val in orig_backup:
             pcm_words[idx] = np.uint16(old_val)
+        if uncorrectable_cols:
+            return CTDBRepairOutcome(
+                success=False,
+                error_message=(
+                    f"Sector damage exceeds CTDB parity correction limit "
+                    f"({len(bad_cols)} damaged column(s); max {max_fix_per_col} errors per column, "
+                    f"npar={entry.npar})."
+                ),
+            )
         return CTDBRepairOutcome(
             success=False,
             error_message=(
@@ -605,6 +708,19 @@ def _attempt_repair_with_entry_at_offset(
     for t_num in sorted(tracks_touched):
         modified_files.append(track_by_num[t_num])
 
+    sorted_tracks = sorted(tracks_touched)
+    logger.info(
+        "[CTDB] Sector repair verified (entry=%s, offset=%d, bad_columns=%d, "
+        "sectors_fixed=%d, samples_fixed=%d, tracks=%s, post_repair_crc32=%08X, confidence=%d).",
+        entry.entry_id,
+        offset_samples,
+        len(bad_cols),
+        len(repaired_sector_indices),
+        len(repaired_sample_indices),
+        sorted_tracks,
+        repaired_crc,
+        entry.confidence,
+    )
     return CTDBRepairOutcome(
         success=True,
         verified=True,
@@ -612,10 +728,12 @@ def _attempt_repair_with_entry_at_offset(
         matched_offset=offset_samples,
         sectors_fixed=len(repaired_sector_indices),
         samples_fixed=len(repaired_sample_indices),
-        repaired_tracks=sorted(tracks_touched),
+        repaired_tracks=sorted_tracks,
         repaired_positions=positions,
         modified_files=modified_files,
         confidence=entry.confidence,
+        matched_crc32=entry.crc32,
+        post_repair_crc32=repaired_crc,
     )
 
 
@@ -625,6 +743,7 @@ def repair_staged_flacs(
     entries_with_parity: Sequence[Tuple[CTDBEntry, Optional[Path]]],
     cancel_event: Optional[threading.Event] = None,
     fallback_offsets: Sequence[int] = (),
+    parity_loader: Optional[Callable[[CTDBEntry], Optional[Path]]] = None,
 ) -> CTDBRepairOutcome:
     """Demuxes staged FLAC tracks to a memmapped PCM stream, locates CTDB offset, repairs, and remuxes."""
     if np is None:
@@ -698,11 +817,41 @@ def repair_staged_flacs(
         had_offset_mismatch = False
 
         try:
+            crc0: Optional[int] = None
             for entry, parity_path in entries_with_parity:
                 if cancel_event and cancel_event.is_set():
                     return CTDBRepairOutcome(success=False, error_message="Cancelled during offset search")
                 if entry.stride != CTDB_STRIDE_SAMPLES:
                     continue
+
+                # Quick CRC check at offset 0 before fetching or loading parity
+                if crc0 is None:
+                    crc0 = compute_ctdb_crc32(pcm_words, 0)
+                if crc0 == entry.crc32:
+                    logger.info(
+                        "[CTDB] Verification Result: BIT-PERFECT "
+                        "(entry=%s, offset=0, confidence=%d, DB match CRC32=%08X, repaired=False, sectors_fixed=0).",
+                        entry.entry_id,
+                        entry.confidence,
+                        entry.crc32,
+                    )
+                    return CTDBRepairOutcome(
+                        success=True,
+                        verified=True,
+                        repaired=False,
+                        matched_offset=0,
+                        confidence=entry.confidence,
+                        matched_crc32=entry.crc32,
+                    )
+
+                if parity_path is None and parity_loader is not None and entry.can_repair:
+                    try:
+                        parity_path = parity_loader(entry)
+                    except Exception as exc:
+                        logger.debug("Lazy parity load failed for entry %s: %s", entry.entry_id, exc)
+                        parity_path = None
+                    if cancel_event and cancel_event.is_set():
+                        return CTDBRepairOutcome(success=False, error_message="Cancelled during parity download")
 
                 parity_mat: Optional[np.ndarray] = None
                 if parity_path is not None and parity_path.exists():
@@ -712,16 +861,6 @@ def repair_staged_flacs(
                         logger.debug("Skipping unusable parity %s: %s", parity_path, exc)
                         parity_mat = None
 
-                # Quick CRC check at offset 0 even if no syndrome/parity is attached
-                if compute_ctdb_crc32(pcm_words, 0) == entry.crc32:
-                    return CTDBRepairOutcome(
-                        success=True,
-                        verified=True,
-                        repaired=False,
-                        matched_offset=0,
-                        confidence=entry.confidence,
-                    )
-
                 offsets = find_offset_candidates(
                     pcm_words,
                     entry,
@@ -729,7 +868,7 @@ def repair_staged_flacs(
                     cancel_event=cancel_event,
                 )
                 logger.debug(
-                    "[CTDB] Entry %s (conf=%d, crc=%08x): candidate offsets found = %s",
+                    "[CTDB] Entry %s (conf=%d, crc=%08X): candidate offsets found = %s",
                     entry.entry_id,
                     entry.confidence,
                     entry.crc32,
@@ -737,9 +876,15 @@ def repair_staged_flacs(
                 )
                 if not offsets:
                     if parity_mat is not None and entry.can_repair and fallback_offsets:
+                        logger.debug(
+                            "[CTDB] Entry %s: no syndrome-matched offsets; trying fallback offsets %s.",
+                            entry.entry_id,
+                            list(fallback_offsets),
+                        )
                         total_s = len(pcm_words) // 2
                         win_s = ctdb_window_samples(total_s)
                         seen_fb: set[int] = set()
+                        fb_tested = 0
                         for fb_off in fallback_offsets:
                             if fb_off in seen_fb or abs(fb_off) >= CTDB_MARGIN_SAMPLES:
                                 continue
@@ -749,13 +894,24 @@ def repair_staged_flacs(
                                 continue
                             if cancel_event and cancel_event.is_set():
                                 return CTDBRepairOutcome(success=False, error_message="Cancelled during repair")
+                            fb_tested += 1
                             if compute_ctdb_crc32(pcm_words, fb_off) == entry.crc32:
+                                logger.info(
+                                    "[CTDB] Verification Result: BIT-PERFECT "
+                                    "(entry=%s, offset=%d, confidence=%d, DB match CRC32=%08X, "
+                                    "repaired=False, sectors_fixed=0).",
+                                    entry.entry_id,
+                                    fb_off,
+                                    entry.confidence,
+                                    entry.crc32,
+                                )
                                 return CTDBRepairOutcome(
                                     success=True,
                                     verified=True,
                                     repaired=False,
                                     matched_offset=fb_off,
                                     confidence=entry.confidence,
+                                    matched_crc32=entry.crc32,
                                 )
                             fb_outcome = _attempt_repair_with_entry_at_offset(
                                 pcm_words,
@@ -764,6 +920,7 @@ def repair_staged_flacs(
                                 fb_off,
                                 audio_track_spans,
                                 cancel_event=cancel_event,
+                                max_uncorrectable_cols=2,
                             )
                             if fb_outcome is None and cancel_event and cancel_event.is_set():
                                 return CTDBRepairOutcome(success=False, error_message="Cancelled during repair")
@@ -774,6 +931,12 @@ def repair_staged_flacs(
                                         slice_words = pcm_full[t_start_s * 2 : t_end_s * 2]
                                         remux_pcm_to_flac(slice_words, t_path, cancel_event=cancel_event)
                                 return fb_outcome
+                        if fb_tested:
+                            logger.debug(
+                                "[CTDB] Entry %s: exhausted %d fallback offset(s) without verification or repair.",
+                                entry.entry_id,
+                                fb_tested,
+                            )
                     had_offset_mismatch = True
                     continue
 
@@ -781,12 +944,22 @@ def repair_staged_flacs(
                     if cancel_event and cancel_event.is_set():
                         return CTDBRepairOutcome(success=False, error_message="Cancelled during repair")
                     if compute_ctdb_crc32(pcm_words, off) == entry.crc32:
+                        logger.info(
+                            "[CTDB] Verification Result: BIT-PERFECT "
+                            "(entry=%s, offset=%d, confidence=%d, DB match CRC32=%08X, "
+                            "repaired=False, sectors_fixed=0).",
+                            entry.entry_id,
+                            off,
+                            entry.confidence,
+                            entry.crc32,
+                        )
                         return CTDBRepairOutcome(
                             success=True,
                             verified=True,
                             repaired=False,
                             matched_offset=off,
                             confidence=entry.confidence,
+                            matched_crc32=entry.crc32,
                         )
                     if parity_mat is None or not entry.can_repair:
                         had_no_parity = True
@@ -826,6 +999,7 @@ def repair_staged_flacs(
             elif had_offset_mismatch:
                 failure_reason = "Could not synchronize sample offset with CTDB database."
 
+            logger.warning("[CTDB] Verification/repair failed: %s", failure_reason)
             return CTDBRepairOutcome(
                 success=False,
                 error_message=failure_reason,

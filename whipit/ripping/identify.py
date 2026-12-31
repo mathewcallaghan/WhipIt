@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 from whipit.audio.metadata import clean_album_title
 from whipit.config import drive_has_disc
@@ -27,6 +27,17 @@ _MB_REL_RE = re.compile(
     r"(?:https?://musicbrainz\.org/release/|(?:\bRelease|\bURL)\s*:\s*(?:https?://musicbrainz\.org/release/)?)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
     re.IGNORECASE,
 )
+
+_PROVIDER_DISPLAY_NAMES: Dict[str, str] = {
+    "musicbrainz": "MusicBrainz",
+    "discogs": "Discogs",
+    "cdtext": "CD-TEXT",
+    "acoustid": "AcoustID",
+}
+
+
+def _format_provider_names(provider_ids: Sequence[str]) -> str:
+    return ", ".join(_PROVIDER_DISPLAY_NAMES.get(pid, pid) for pid in provider_ids)
 
 
 @dataclass
@@ -55,6 +66,15 @@ class DiscInspectionResult:
     pre_emphasis_tracks: List[int] = field(default_factory=list)
     pre_emphasis_source: Optional[str] = None
     toc: Optional[DiscTOCInfo] = None
+    source_provider: Optional[str] = None
+    external_id: Optional[str] = None
+    label: Optional[str] = None
+    matrix_info: Optional[str] = None
+    discogs_release_id: Optional[str] = None
+    track_isrcs: Dict[int, str] = field(default_factory=dict)
+    checked_providers: List[str] = field(default_factory=list)
+    skipped_providers: Dict[str, str] = field(default_factory=dict)
+    failed_providers: Dict[str, str] = field(default_factory=dict)
 
 
 def format_duration(dur_str: Optional[str]) -> Optional[str]:
@@ -269,6 +289,7 @@ def inspect_disc(
 
     mb_releases_map = {}
     mb_lookup_failed = False
+    mb_checked_directly = False
     mb_error_detail: Optional[str] = None
     if disc_id:
         try:
@@ -294,11 +315,14 @@ def inspect_disc(
                         timeout=10.0,
                     )
                     mb_json = json.loads(raw_mb.decode("utf-8"))
+                    mb_checked_directly = True
                     break
                 except urllib.error.HTTPError as err:
                     if err.code in (429, 502, 503, 504) and attempt == 0:
                         continue
-                    if err.code != 404:
+                    if err.code == 404:
+                        mb_checked_directly = True
+                    else:
                         mb_lookup_failed = True
                         mb_error_detail = f"HTTP {err.code}"
                     raise
@@ -540,6 +564,7 @@ def inspect_disc(
     success = (returncode == 0) or bool(primary_url or primary_artist != "Unknown Artist")
     err_msg = None
     mb_unavailable = False
+    is_not_found = False
     if not success:
         out_lower = out.lower()
         is_not_found = (
@@ -555,7 +580,7 @@ def inspect_disc(
                 "Please try again later, or click Edit Info to enter metadata manually."
             )
         elif is_not_found:
-            err_msg = "Disc detected, but not catalogued in MusicBrainz database."
+            err_msg = "Disc detected, but no matching metadata was found in checked databases."
         else:
             err_msg = "Failed to inspect disc metadata."
 
@@ -563,14 +588,16 @@ def inspect_disc(
     pre_emphasis_tracks: List[int] = []
     pre_emphasis_source: Optional[str] = None
     cdrdao_toc: Optional[DiscTOCInfo] = None
+    cdrdao_subcode = None
     if not (cancel_event and cancel_event.is_set()) and not timed_out and "no cd detected" not in out.lower():
         remaining = timeout - (time.time() - start_time)
         if remaining >= 2.0:
             pe_res = detect_pre_emphasis(
                 device_path,
-                timeout=min(30.0, remaining),
-                stall_timeout=min(15.0, remaining),
+                timeout=min(20.0, remaining),
+                stall_timeout=min(12.0, remaining),
                 cancel_event=cancel_event,
+                fast_toc=True,
             )
             if pe_res.cancelled or (cancel_event and cancel_event.is_set()):
                 return DiscInspectionResult(
@@ -578,17 +605,177 @@ def inspect_disc(
                     raw_output=out,
                     error_message="Disc inspection cancelled.",
                 )
+            logger.debug(
+                "[%s] Pre-emphasis/subcode scan finished: scan_performed=%s timed_out=%s "
+                "pre_emphasis=%s has_subcode=%s error=%r",
+                device_path,
+                pe_res.scan_performed,
+                pe_res.timed_out,
+                list(pe_res.tracks),
+                bool(pe_res.subcode and pe_res.subcode.has_meaningful_data),
+                pe_res.error_message,
+            )
+            if pe_res.timed_out or (not pe_res.scan_performed and pe_res.error_message):
+                logger.warning(
+                    "[%s] Subcode/pre-emphasis scan incomplete: %s",
+                    device_path,
+                    pe_res.error_message or "timed out",
+                )
             has_pre_emphasis = pe_res.has_pre_emphasis
             pre_emphasis_tracks = list(pe_res.tracks)
             pre_emphasis_source = pe_res.source if pe_res.has_pre_emphasis else None
             cdrdao_toc = getattr(pe_res, "toc", None)
+            cdrdao_subcode = getattr(pe_res, "subcode", None)
 
     resolved_toc = merge_toc_info(parse_toc_from_mb_lookup_url(mb_lookup_url), cdrdao_toc)
 
-    logger.debug(
-        "[%s] inspect_disc result: success=%s disc_id=%s releases=%d tracks=%s artist=%r title=%r mbid=%s disc=%s/%s pre_emphasis=%s",
+    source_provider: Optional[str] = matching_releases[0].source_provider if matching_releases else None
+    external_id: Optional[str] = matching_releases[0].external_id if matching_releases else None
+    primary_label: Optional[str] = matching_releases[0].label if matching_releases else None
+    primary_matrix: Optional[str] = matching_releases[0].matrix_info if matching_releases else None
+    discogs_release_id: Optional[str] = None
+    track_isrcs: Dict[int, str] = {}
+    checked_providers: List[str] = []
+    skipped_providers: Dict[str, str] = {}
+    failed_providers: Dict[str, str] = {}
+
+    if not timed_out and "no cd detected" not in out.lower() and not (cancel_event and cancel_event.is_set()):
+        if resolved_toc is not None or (cdrdao_subcode is not None and cdrdao_subcode.has_meaningful_data) or matching_releases:
+            from whipit.services.metadata_aggregator_service import MetadataAggregatorService
+
+            mb_already_checked = bool(
+                mb_checked_directly
+                or is_not_found
+                or mb_lookup_failed
+                or (whipper_mb_error and not matching_releases)
+            )
+            agg_res = MetadataAggregatorService().resolve_by_toc(
+                resolved_toc,
+                disc_id=disc_id,
+                mb_releases=matching_releases,
+                subcode=cdrdao_subcode,
+                cancel_event=cancel_event,
+                timeout=min(10.0, max(2.0, timeout - (time.time() - start_time))),
+                mb_already_checked=mb_already_checked,
+            )
+            checked_providers = list(agg_res.checked_providers)
+            skipped_providers = dict(agg_res.skipped_providers)
+            failed_providers = dict(agg_res.failed_providers)
+            if mb_lookup_failed and mb_error_detail:
+                failed_providers.setdefault("musicbrainz", mb_error_detail)
+            if not matching_releases and agg_res.releases:
+                matching_releases = list(agg_res.releases)
+                chosen = matching_releases[0]
+                source_provider = chosen.source_provider
+                external_id = chosen.external_id
+                primary_label = chosen.label
+                primary_matrix = chosen.matrix_info
+                primary_artist = chosen.artist
+                primary_title = clean_album_title(chosen.title)
+                primary_barcode = chosen.barcode or primary_barcode
+                primary_cat = chosen.cat_no or primary_cat
+                disc_no = chosen.disc_number if chosen.disc_number is not None else disc_no
+                tot_discs = chosen.total_discs if chosen.total_discs is not None else tot_discs
+                primary_disambiguation = chosen.disambiguation
+                primary_tracks = list(chosen.tracks)
+                if chosen.source_provider == "musicbrainz" and chosen.mbid:
+                    primary_mbid = chosen.mbid
+                    primary_url = f"https://musicbrainz.org/release/{primary_mbid}"
+                    if not primary_tracks:
+                        from whipit.audio.metadata import fetch_release_details
+
+                        details = fetch_release_details(
+                            primary_mbid,
+                            barcode=primary_barcode,
+                            artist=primary_artist,
+                            title=primary_title,
+                            expected_tracks=tracks_count,
+                            disc_number=disc_no,
+                            disc_id=disc_id,
+                        )
+                        primary_tracks = getattr(details, "tracks", [])
+                        discogs_url = getattr(details, "discogs_url", None)
+                        primary_label = primary_label or getattr(details, "label", None)
+                        discogs_release_id = getattr(details, "discogs_release_id", None)
+                        if primary_tracks:
+                            chosen.tracks = list(primary_tracks)
+                elif chosen.source_provider == "discogs" and chosen.external_id:
+                    discogs_release_id = chosen.external_id
+                    discogs_url = f"https://www.discogs.com/release/{chosen.external_id}"
+                if tracks_count is None and primary_tracks:
+                    tracks_count = len(primary_tracks)
+                if duration is None and chosen.duration:
+                    duration = chosen.duration
+                success = True
+                err_msg = None
+            elif matching_releases:
+                matching_releases = list(agg_res.releases)
+            else:
+                if agg_res.mb_unavailable and not mb_unavailable:
+                    mb_unavailable = True
+                    mb_detail = failed_providers.get("musicbrainz")
+                    detail_suffix = f" ({mb_detail})" if mb_detail else ""
+                    err_msg = (
+                        f"MusicBrainz is currently unavailable or timed out{detail_suffix}. "
+                        "Please try again later, or click Edit Info to enter metadata manually."
+                    )
+                elif not mb_unavailable and (
+                    is_not_found
+                    or resolved_toc is not None
+                    or tracks_count is not None
+                    or checked_providers
+                    or skipped_providers
+                ):
+                    if checked_providers:
+                        non_failed = [p for p in checked_providers if p not in failed_providers]
+                        failed_items = [(p, failed_providers[p]) for p in checked_providers if p in failed_providers]
+                        if non_failed and failed_items:
+                            ok_str = _format_provider_names(non_failed)
+                            fail_str = "; ".join(
+                                f"{_PROVIDER_DISPLAY_NAMES.get(p, p)} ({reason})"
+                                for p, reason in failed_items
+                            )
+                            err_msg = f"Disc detected, but no metadata was found in {ok_str}; failed to reach: {fail_str}."
+                        elif failed_items:
+                            fail_str = "; ".join(
+                                f"{_PROVIDER_DISPLAY_NAMES.get(p, p)} ({reason})"
+                                for p, reason in failed_items
+                            )
+                            err_msg = f"Disc detected, but no metadata was found; provider errors: {fail_str}."
+                        else:
+                            checked_str = _format_provider_names(non_failed)
+                            err_msg = f"Disc detected, but no metadata was found in checked databases ({checked_str})."
+                    else:
+                        err_msg = "Disc detected, but no active metadata providers were eligible to query."
+
+            if agg_res.subcode_catalog and not primary_barcode:
+                primary_barcode = agg_res.subcode_catalog
+            track_isrcs.update(agg_res.subcode_isrcs)
+
+    for tr in primary_tracks:
+        if getattr(tr, "isrc", None):
+            track_isrcs.setdefault(tr.number, tr.isrc)
+
+    if discogs_url and not discogs_release_id:
+        m_dg = re.search(r"discogs\.com/(?:[^/]+/)?release/(\d+)", discogs_url, re.IGNORECASE)
+        if m_dg:
+            discogs_release_id = m_dg.group(1)
+
+    logger.info(
+        "[%s] Disc inspection complete: success=%s provider=%s checked=%s skipped=%s failed=%s error=%r",
         device_path,
         success,
+        source_provider,
+        checked_providers,
+        skipped_providers,
+        failed_providers,
+        err_msg,
+    )
+    logger.debug(
+        "[%s] inspect_disc result: success=%s provider=%s disc_id=%s releases=%d tracks=%s artist=%r title=%r mbid=%s disc=%s/%s pre_emphasis=%s",
+        device_path,
+        success,
+        source_provider,
         disc_id,
         len(matching_releases),
         tracks_count,
@@ -624,4 +811,13 @@ def inspect_disc(
         pre_emphasis_tracks=pre_emphasis_tracks,
         pre_emphasis_source=pre_emphasis_source,
         toc=resolved_toc,
+        source_provider=source_provider,
+        external_id=external_id,
+        label=primary_label,
+        matrix_info=primary_matrix,
+        discogs_release_id=discogs_release_id,
+        track_isrcs=track_isrcs,
+        checked_providers=checked_providers,
+        skipped_providers=skipped_providers,
+        failed_providers=failed_providers,
     )

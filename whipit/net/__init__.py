@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -66,8 +67,15 @@ def _create_ipv4_connection(
     """Creates a TCP socket preferring IPv4 (AF_INET) to avoid stalled Linux IPv6 handshakes."""
     host, port = address
     err: Optional[OSError] = None
+    has_numeric_timeout = isinstance(timeout, (int, float)) and not isinstance(timeout, bool)
+    deadline = (time.monotonic() + float(timeout)) if has_numeric_timeout else None
+    attempt = 0
 
     for family in (socket.AF_INET, socket.AF_INET6):
+        if deadline is not None and time.monotonic() >= deadline:
+            if err is None:
+                err = TimeoutError("timed out")
+            break
         try:
             addr_infos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
         except OSError as exc:
@@ -78,9 +86,22 @@ def _create_ipv4_connection(
         for af, socktype, proto, _canonname, sa in addr_infos:
             sock: Optional[socket.socket] = None
             try:
+                if deadline is not None:
+                    if float(timeout) <= 0:
+                        raise TimeoutError("timed out")
+                    if attempt == 0:
+                        sock_timeout: Any = timeout
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("timed out")
+                        sock_timeout = remaining
+                else:
+                    sock_timeout = timeout
+                attempt += 1
                 sock = socket.socket(af, socktype, proto)
-                if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
-                    sock.settimeout(timeout)
+                if sock_timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(sock_timeout)
                 if source_address:
                     sock.bind(source_address)
                 sock.connect(sa)

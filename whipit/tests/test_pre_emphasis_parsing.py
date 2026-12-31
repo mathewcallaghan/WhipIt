@@ -141,6 +141,21 @@ def test_detect_pre_emphasis_subprocess_lifecycle(tmp_path: Path, monkeypatch: p
     assert res_ok.tracks == [2]
     assert res_ok.source == "Disc TOC / Subcode"
 
+    # 2b. Verify --fast-toc flag toggling
+    argv_log = tmp_path / "cdrdao_argv.txt"
+    cdrdao_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+        "pathlib.Path(sys.argv[-1]).write_text('CD_DA\\nTRACK AUDIO\\nNO PRE_EMPHASIS\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    cdrdao_bin.chmod(0o755)
+    detect_pre_emphasis("/dev/sr0")
+    assert "--fast-toc" in argv_log.read_text(encoding="utf-8")
+    detect_pre_emphasis("/dev/sr0", fast_toc=False)
+    assert "--fast-toc" not in argv_log.read_text(encoding="utf-8")
+
     # 3. Stall timeout releases drive locks
     cdrdao_bin.write_text(
         f"#!{sys.executable}\n"
@@ -153,6 +168,7 @@ def test_detect_pre_emphasis_subprocess_lifecycle(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr("whipit.ripping.pre_emphasis.release_drive_locks", lambda dev: released.append(dev))
     res_stall = detect_pre_emphasis("/dev/sr0", timeout=5.0, stall_timeout=0.35)
     assert res_stall.timed_out is True
+    assert res_stall.scan_performed is False
     assert res_stall.tracks == []
     assert released == ["/dev/sr0"]
 

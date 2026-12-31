@@ -23,6 +23,8 @@ from whipit.repair.ctdb import (
     repair_staged_flacs,
 )
 from whipit.repair.gf16 import compute_syndromes, decode_column, encode_column_syndromes
+from whipit.ripping.raw import CD_FRAME_BYTES, RawSectorExtractor, RawTrackSlice
+from whipit.services.ctdb_service import _build_fallback_offsets
 
 
 def _build_synthetic_disc(
@@ -284,3 +286,181 @@ def test_burst_error_and_scattered_probe_offset_recovery(tmp_path: Path, monkeyp
         np.frombuffer(flac2.read_bytes(), dtype="<u2"),
     ])
     assert np.array_equal(repaired_pcm, clean_pcm)
+
+
+def test_find_offset_candidates_corrupted_col0() -> None:
+    _, clean_pcm, entry, parity_mat = _build_synthetic_disc(
+        num_tracks=2,
+        frames_per_track=30,
+        npar=8,
+        offset_samples=100,
+    )
+    damaged = clean_pcm.copy()
+    col0_base = CTDB_MARGIN_WORDS + 100 * 2
+    damaged[col0_base] ^= np.uint16(0xFFFF)
+    damaged[col0_base + CTDB_STRIDE_WORDS] ^= np.uint16(0xA5A5)
+
+    candidates = find_offset_candidates(damaged, entry, parity_matrix=parity_mat)
+    assert candidates == [100]
+
+
+def test_raw_rescue_fallback_offset_grid_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 120 frames/track -> nrows=22 (> npar//2=8), preventing full-window rewrite at wrong offset 0
+    toc, clean_pcm, entry, parity_mat = _build_synthetic_disc(
+        num_tracks=2,
+        frames_per_track=120,
+        npar=16,
+        offset_samples=667,
+    )
+    parity_path = tmp_path / "raw_grid.ctdb"
+    parity_path.write_bytes(parity_mat.astype("<u2").tobytes())
+
+    corrupted = clean_pcm.copy()
+    tr2_start_word = 120 * CD_SAMPLES_PER_FRAME * 2
+    # Inject 5 damaged sectors (2 bad PCM words per sector = 10 bad words total)
+    for sec_off in (0, 2, 4, 6, 8):
+        s_w = tr2_start_word + sec_off * CD_SAMPLES_PER_FRAME * 2
+        corrupted[s_w] ^= np.uint16(0x5A5A)
+        corrupted[s_w + 1] ^= np.uint16(0x3C3C)
+
+    assert compute_ctdb_crc32(corrupted, offset_samples=667) != entry.crc32
+
+    flac1 = tmp_path / "01.flac"
+    flac2 = tmp_path / "02.flac"
+    flac1.write_bytes(corrupted[:tr2_start_word].astype("<u2").tobytes())
+    flac2.write_bytes(corrupted[tr2_start_word:].astype("<u2").tobytes())
+
+    def fake_decode(path: Path, out_fh: object, **kw: object) -> int:
+        raw = path.read_bytes()
+        out_fh.write(raw)  # type: ignore[attr-defined]
+        return len(raw) // 4
+
+    def fake_remux(words: np.ndarray, out_path: Path, **kw: object) -> None:
+        out_path.write_bytes(np.ascontiguousarray(words, dtype="<u2").tobytes())
+
+    monkeypatch.setattr("whipit.repair.ctdb._decode_flac_to_stream", fake_decode)
+    monkeypatch.setattr("whipit.repair.ctdb.remux_pcm_to_flac", fake_remux)
+    monkeypatch.setattr("whipit.repair.ctdb.find_offset_candidates", lambda *a, **kw: [])
+
+    fb_offsets = _build_fallback_offsets(drive_offset=6, is_raw_rescue=True)
+    assert 667 in fb_offsets
+    assert all(abs(off) < CTDB_MARGIN_SAMPLES for off in fb_offsets)
+    assert len(fb_offsets) == len(set(fb_offsets))
+    assert fb_offsets == sorted(fb_offsets, key=abs)
+
+    outcome = repair_staged_flacs([flac1, flac2], toc, [(entry, parity_path)], fallback_offsets=fb_offsets)
+    assert outcome.success is True
+    assert outcome.repaired is True
+    assert outcome.matched_offset == 667
+    assert outcome.post_repair_crc32 == entry.crc32
+
+    repaired_pcm = np.concatenate([
+        np.frombuffer(flac1.read_bytes(), dtype="<u2"),
+        np.frombuffer(flac2.read_bytes(), dtype="<u2"),
+    ])
+    assert np.array_equal(repaired_pcm, clean_pcm)
+
+
+def test_raw_sector_extractor_drive_offset_slicing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bin_path = tmp_path / "raw_recovery.bin"
+    bin_size = CD_FRAME_BYTES * 10
+    bin_path.write_bytes(b"\x01\x02\x03\x04" * (bin_size // 4))
+    out_flac = tmp_path / "01.flac"
+
+    written = bytearray()
+    seeks: list[int] = []
+
+    class FakeStdin:
+        def write(self, data: bytes) -> int:
+            written.extend(data)
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, cmd: list[str], **kw: object) -> None:
+            self.stdin = FakeStdin()
+
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+            out_flac.write_bytes(b"FAKE_FLAC")
+            return b"", b""
+
+    class SpyBinaryFile:
+        def __init__(self, real_fh: object) -> None:
+            self._fh = real_fh
+
+        def __enter__(self) -> SpyBinaryFile:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+            return bool(self._fh.__exit__(exc_type, exc, tb))  # type: ignore[attr-defined]
+
+        def seek(self, pos: int, whence: int = 0) -> int:
+            seeks.append(pos)
+            return int(self._fh.seek(pos, whence))  # type: ignore[attr-defined]
+
+        def read(self, size: int = -1) -> bytes:
+            return bytes(self._fh.read(size))  # type: ignore[attr-defined]
+
+    real_open = open
+
+    def spy_open(file: object, mode: str = "r", *args: object, **kwargs: object) -> object:
+        fh = real_open(file, mode, *args, **kwargs)
+        if Path(str(file)) == bin_path and "b" in mode:
+            return SpyBinaryFile(fh)
+        return fh
+
+    monkeypatch.setattr("whipit.ripping.raw.subprocess.Popen", FakeProc)
+    monkeypatch.setattr("builtins.open", spy_open)
+
+    # Positive calibrated offset (+102 samples -> +408 bytes)
+    extractor = RawSectorExtractor("/dev/sr0", drive_offset=102)
+    track_slice = RawTrackSlice(track_number=1, segments=[(0, CD_FRAME_BYTES * 2)])
+    assert extractor._encode_slice_to_flac(bin_path, bin_size, track_slice, out_flac, cancel_event=None) is True
+    assert seeks == [408]
+    assert len(written) == CD_FRAME_BYTES * 2
+
+    raw_data = b"\x01\x02\x03\x04" * (bin_size // 4)
+
+    # Lead-out zero-padding preserves exact slice length when calibrated offset extends past bin_size
+    seeks.clear()
+    written.clear()
+    tail_slice = RawTrackSlice(track_number=2, segments=[(CD_FRAME_BYTES * 9, CD_FRAME_BYTES * 2)])
+    assert extractor._encode_slice_to_flac(bin_path, bin_size, tail_slice, out_flac, cancel_event=None) is True
+    tail_start = CD_FRAME_BYTES * 9 + 408
+    expected_read = bin_size - tail_start
+    assert seeks == [tail_start]
+    assert len(written) == CD_FRAME_BYTES * 2
+    assert bytes(written[:expected_read]) == raw_data[tail_start:]
+    assert bytes(written[expected_read:]) == b"\x00" * (CD_FRAME_BYTES * 2 - expected_read)
+
+    # Negative offset zero-pads lead-in silence and preserves exact slice length
+    seeks.clear()
+    written.clear()
+    neg_extractor = RawSectorExtractor("/dev/sr0", drive_offset=-54)
+    head_slice = RawTrackSlice(track_number=1, segments=[(0, CD_FRAME_BYTES)])
+    assert neg_extractor._encode_slice_to_flac(bin_path, bin_size, head_slice, out_flac, cancel_event=None) is True
+    assert seeks == [0]
+    assert len(written) == CD_FRAME_BYTES
+    assert bytes(written[:216]) == b"\x00" * 216
+    assert bytes(written[216:]) == raw_data[: CD_FRAME_BYTES - 216]
+
+    # Open-ended segment (length=None) with +6 offset preserves full TOC byte length
+    seeks.clear()
+    written.clear()
+    pos6_extractor = RawSectorExtractor("/dev/sr0", drive_offset=6)
+    open_slice = RawTrackSlice(track_number=1, segments=[(0, None)])
+    assert pos6_extractor._encode_slice_to_flac(bin_path, bin_size, open_slice, out_flac, cancel_event=None) is True
+    assert seeks == [24]
+    assert len(written) == bin_size
+    assert bytes(written[:-24]) == raw_data[24:]
+    assert bytes(written[-24:]) == b"\x00" * 24

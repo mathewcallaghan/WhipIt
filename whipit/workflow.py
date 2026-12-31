@@ -43,6 +43,7 @@ from whipit.services.ctdb_service import CTDBService, CTDBServiceResult
 from whipit.services.extraction_service import (
     ExtractionService,
 )
+from whipit.services.metadata_aggregator_service import MetadataAggregatorService
 from whipit.services.publication_service import PublicationService
 from whipit.services.recovery_service import RecoveryService
 from whipit.services.stage_metadata_service import StageMetadataService
@@ -519,6 +520,19 @@ class RipWorkflowCoordinator:
         self.manifest.verification.accuraterip_summary = rip_res.accuraterip_summary
         self.manifest.verification.is_accurate = (rip_res.accuraterip_summary == "All tracks accurately ripped")
         self.manifest.verification.is_unverified = not self.manifest.verification.is_accurate and (rip_res.health_status == "No errors occurred")
+
+        acoustid_meta = MetadataAggregatorService().resolve_post_rip_acoustid(
+            rip_res.flac_files,
+            self.manifest.metadata,
+            cancel_event=self.cancel_event,
+        )
+        if acoustid_meta is not None:
+            self.manifest.metadata = acoustid_meta
+            self.ui.on_log(
+                LogLevel.INFO,
+                f"AcoustID matched audio fingerprint: {acoustid_meta.artist} - {acoustid_meta.album}",
+            )
+
         self.store.save(self.manifest)
 
         self._transition(WorkflowState.RIP_EXTRACTED)
@@ -550,7 +564,15 @@ class RipWorkflowCoordinator:
                 if rip_res.effective_offset is not None
                 else self.manifest.device.read_offset
             )
-            fb_offsets = [0, drive_off] if (drive_off is not None and drive_off != 0) else [0]
+            is_raw_fb = bool(
+                getattr(rip_res, "raw_fallback", False)
+                or (getattr(rip_res, "log_path", None) is not None and rip_res.log_path.name == "raw_recovery.log")
+                or "raw sector recovery" in (getattr(rip_res, "accuraterip_summary", None) or "").lower()
+            )
+            if drive_off is not None and drive_off != 0:
+                fb_offsets = [0, -drive_off, drive_off] if is_raw_fb else [0, drive_off, -drive_off]
+            else:
+                fb_offsets = [0]
             res = self.ctdb_service.attempt_repair(
                 stage_flac=stage_flac_dir,
                 raw_source_dir=rip_res.content_dir,
@@ -562,6 +584,7 @@ class RipWorkflowCoordinator:
                 fallback_offsets=fb_offsets,
                 ui=self.ui,
                 cancel_event=self.cancel_event,
+                is_raw_rescue=is_raw_fb,
             )
             ctdb_holder.append(res)
 

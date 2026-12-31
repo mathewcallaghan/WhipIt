@@ -20,6 +20,16 @@ _RE_LOG_YAML_TRACK = re.compile(r"^\s*(\d{1,2})\s*:\s*$")
 _RE_LOG_CLASSIC_TRACK = re.compile(r"^\s*Track\s+(\d{1,2})\b", re.IGNORECASE)
 _RE_LOG_FILENAME = re.compile(r"^\s*Filename\s*[: ]\s*(.+)$", re.IGNORECASE)
 _RE_LOG_FILENAME_NUM = re.compile(r"^(\d+)[.\s_-]")
+_RE_AR_VERSION = re.compile(r"\baccuraterip\s+(v[12])\b", re.IGNORECASE)
+_RE_AR_CONFIDENCE = re.compile(r"\bconfidence\s*[:=]?\s*(\d+(?:\s*/\s*\d+)?)\b", re.IGNORECASE)
+_RE_AR_LOCAL_CRC = re.compile(
+    r"\b(?:local|copy|accuraterip)\s+crc(?:32)?\s*[:=]?\s*([0-9a-f]{8})\b",
+    re.IGNORECASE,
+)
+_RE_AR_DB_CRC = re.compile(
+    r"\b(?:remote|db|database|expected)\s+crc(?:32)?\s*[:=]?\s*([0-9a-f]{8})\b",
+    re.IGNORECASE,
+)
 
 
 def parse_cue_expected_tracks(cue_path: Path) -> int:
@@ -61,6 +71,8 @@ def _classify_ar_line(text: str) -> Optional[str]:
             "not present in accuraterip",
             "not found in accuraterip",
             "not in accuraterip",
+            "not present in database",
+            "not found in database",
             "not in database",
             "no match",
         )
@@ -156,6 +168,127 @@ def parse_whipper_track_statuses(report_path: Path) -> Dict[int, str]:
                 statuses[current_track] = verdict
 
     return dict(sorted(statuses.items()))
+
+
+def parse_whipper_accuraterip_details(report_path: Path) -> Dict[int, Dict[str, Optional[str]]]:
+    """Parses per-track AccurateRip details (status, version, confidence, local/db CRC32) when present."""
+    if not report_path.exists() or not report_path.is_file():
+        return {}
+    try:
+        content = report_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+
+    details: Dict[int, Dict[str, Optional[str]]] = {}
+    current_track: Optional[int] = None
+    in_ar_section = False
+    sec_version: Optional[str] = None
+    sec_confidence: Optional[str] = None
+    sec_local_crc: Optional[str] = None
+    sec_db_crc: Optional[str] = None
+    active_entry: Optional[Dict[str, Optional[str]]] = None
+    priority = {"no_match": 1, "mismatch": 2, "accurate": 3}
+
+    def _reset_section(ver: Optional[str] = None) -> None:
+        nonlocal sec_version, sec_confidence, sec_local_crc, sec_db_crc, active_entry
+        sec_version = ver
+        sec_confidence = None
+        sec_local_crc = None
+        sec_db_crc = None
+        active_entry = None
+
+    for raw_line in content.splitlines():
+        m_yaml = _RE_LOG_YAML_TRACK.match(raw_line)
+        if m_yaml:
+            t_num = int(m_yaml.group(1))
+            if 1 <= t_num <= 99:
+                current_track = t_num
+                in_ar_section = False
+                _reset_section()
+            continue
+
+        m_cls = _RE_LOG_CLASSIC_TRACK.match(raw_line)
+        if m_cls:
+            t_num = int(m_cls.group(1))
+            if 1 <= t_num <= 99:
+                current_track = t_num
+                in_ar_section = False
+                _reset_section()
+            continue
+
+        m_fn = _RE_LOG_FILENAME.match(raw_line)
+        if m_fn:
+            fname = Path(m_fn.group(1).strip().strip("\"'")).name
+            m_fnum = _RE_LOG_FILENAME_NUM.match(fname)
+            if m_fnum:
+                t_num = int(m_fnum.group(1))
+                if 1 <= t_num <= 99:
+                    current_track = t_num
+                    in_ar_section = False
+                    _reset_section()
+            continue
+
+        if current_track is None:
+            continue
+
+        stripped = raw_line.strip()
+        low = stripped.lower()
+        verdict: Optional[str] = None
+        if low.startswith("accuraterip"):
+            in_ar_section = True
+            m_ver = _RE_AR_VERSION.search(stripped)
+            _reset_section(m_ver.group(1).lower() if m_ver else sec_version)
+            verdict = _classify_ar_line(stripped)
+        elif in_ar_section and ("result:" in low or "accuraterip" in low):
+            verdict = _classify_ar_line(stripped)
+        elif "accuraterip" in low and "summary" not in low:
+            m_ver = _RE_AR_VERSION.search(stripped)
+            if m_ver:
+                sec_version = m_ver.group(1).lower()
+            verdict = _classify_ar_line(stripped)
+        elif in_ar_section and stripped and not raw_line.startswith((" ", "\t")):
+            in_ar_section = False
+            _reset_section()
+            continue
+
+        if in_ar_section or verdict is not None:
+            m_conf = _RE_AR_CONFIDENCE.search(stripped)
+            if m_conf:
+                sec_confidence = re.sub(r"\s+", "", m_conf.group(1))
+                if active_entry is not None:
+                    active_entry["confidence"] = sec_confidence
+            m_loc = _RE_AR_LOCAL_CRC.search(stripped)
+            if m_loc:
+                sec_local_crc = m_loc.group(1).upper()
+                if active_entry is not None:
+                    active_entry["local_crc"] = sec_local_crc
+            m_db = _RE_AR_DB_CRC.search(stripped)
+            if m_db:
+                sec_db_crc = m_db.group(1).upper()
+                if active_entry is not None:
+                    active_entry["db_crc"] = sec_db_crc
+
+        if verdict:
+            prev = details.get(current_track)
+            prev_status = prev["status"] if prev else None
+            should_replace = (
+                prev is None
+                or prev_status is None
+                or priority[verdict] > priority[prev_status]
+                or (priority[verdict] == priority[prev_status] and sec_version == "v2")
+            )
+            if should_replace:
+                entry: Dict[str, Optional[str]] = {
+                    "status": verdict,
+                    "version": sec_version,
+                    "confidence": sec_confidence,
+                    "local_crc": sec_local_crc,
+                    "db_crc": sec_db_crc,
+                }
+                details[current_track] = entry
+                active_entry = entry
+
+    return dict(sorted(details.items()))
 
 
 def _msf_to_frames(spec: str) -> Optional[int]:

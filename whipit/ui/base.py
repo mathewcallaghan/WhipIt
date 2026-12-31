@@ -381,10 +381,11 @@ class CliInteractionAdapter(UserInteractionPort):
             return None
         if len(releases) == 1 or not self.is_interactive():
             return releases[0].mbid
-        sys.stdout.write("Matching MusicBrainz releases:\n")
+        sys.stdout.write("Matching releases:\n")
         for i, r in enumerate(releases, 1):
+            prov = (getattr(r, "source_provider", None) or "musicbrainz").upper()
             extra = f" ({r.country or 'Unknown'} {r.year or ''})" if (r.country or r.year) else ""
-            sys.stdout.write(f"  [{i}] {r.title} by {r.artist}{extra}\n")
+            sys.stdout.write(f"  [{i}] [{prov}] {r.title} by {r.artist}{extra}\n")
         sys.stdout.write(f"Select release [1-{len(releases)}]: ")
         sys.stdout.flush()
         try:

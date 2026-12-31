@@ -102,7 +102,13 @@ class ExtractionService:
         ui: UserInteractionPort,
         cancel_event: threading.Event,
     ) -> Tuple[bool, Optional[str], AlbumMetadata]:
-        if release_id or current_metadata.musicbrainz_id or unknown_disc or not ui.is_interactive():
+        if (
+            release_id
+            or current_metadata.musicbrainz_id
+            or current_metadata.source_provider not in (None, "musicbrainz")
+            or unknown_disc
+            or not ui.is_interactive()
+        ):
             return True, release_id or current_metadata.musicbrainz_id, current_metadata
 
         ui.on_log(LogLevel.INFO, "Checking MusicBrainz for matching pressings...")
@@ -147,6 +153,20 @@ class ExtractionService:
                 pe_ignored = True
                 pe_tracks = []
 
+        chosen_provider = getattr(chosen_rel, "source_provider", None) or getattr(insp, "source_provider", None)
+        is_genuine_mbid = bool(
+            chosen_id
+            and (chosen_provider in (None, "musicbrainz"))
+            and _MBID_RE.fullmatch(str(chosen_id).strip())
+        )
+        whipper_release_id: Optional[str] = str(chosen_id).strip().lower() if is_genuine_mbid else None
+        insp_isrcs = dict(getattr(insp, "track_isrcs", None) or {})
+        merged_isrcs = dict(insp_isrcs)
+        for tr in getattr(chosen_rel, "tracks", None) or ():
+            if getattr(tr, "isrc", None):
+                merged_isrcs.setdefault(tr.number, tr.isrc)
+        merged_isrcs.update(current_metadata.track_isrcs)
+
         metadata = current_metadata
         if chosen_id and rel_artist != "Unknown Artist":
             clean_title = clean_album_title(rel_title)
@@ -154,32 +174,68 @@ class ExtractionService:
             clean_album = _clean_tag_text(clean_title, "Unknown Album")
             chosen_disc_no = getattr(chosen_rel, "disc_number", None) or getattr(insp, "disc_number", None)
             chosen_tot_discs = getattr(chosen_rel, "total_discs", None) or getattr(insp, "total_discs", None)
+            custom_titles = dict(current_metadata.custom_track_titles)
+            custom_artists = dict(current_metadata.custom_track_artists)
+            if not is_genuine_mbid and chosen_rel and chosen_rel.tracks:
+                for tr in chosen_rel.tracks:
+                    if tr.title and tr.number not in custom_titles:
+                        custom_titles[tr.number] = tr.title
+                    if tr.artist and tr.number not in custom_artists:
+                        custom_artists[tr.number] = tr.artist
+
+            dg_rel_id = (
+                chosen_rel.external_id
+                if chosen_rel and chosen_rel.source_provider == "discogs"
+                else getattr(insp, "discogs_release_id", None)
+            )
+            dg_url = (
+                f"https://www.discogs.com/release/{dg_rel_id}"
+                if dg_rel_id and not is_genuine_mbid
+                else insp.discogs_url
+            )
             metadata = AlbumMetadata(
                 artist=clean_artist,
                 album=clean_album,
                 disc_number=current_metadata.disc_number if current_metadata.disc_number is not None else chosen_disc_no,
                 total_discs=current_metadata.total_discs if current_metadata.total_discs is not None else chosen_tot_discs,
                 album_stem=format_album_stem(clean_artist, clean_album),
-                musicbrainz_id=chosen_id,
-                musicbrainz_url=f"https://musicbrainz.org/release/{chosen_id}",
+                musicbrainz_id=whipper_release_id,
+                musicbrainz_url=f"https://musicbrainz.org/release/{whipper_release_id}" if whipper_release_id else None,
                 musicbrainz_lookup_url=insp.mb_lookup_url,
-                discogs_url=insp.discogs_url,
+                discogs_url=dg_url,
                 year=current_metadata.year or getattr(chosen_rel, "year", None),
                 genre=current_metadata.genre,
                 country=current_metadata.country or getattr(chosen_rel, "country", None),
                 cat_no=current_metadata.cat_no or getattr(chosen_rel, "cat_no", None),
-                custom_track_titles=current_metadata.custom_track_titles,
-                custom_track_artists=current_metadata.custom_track_artists,
+                custom_track_titles=custom_titles,
+                custom_track_artists=custom_artists,
                 clear_musicbrainz_release_id=current_metadata.clear_musicbrainz_release_id,
                 pre_emphasis_tracks=pe_tracks,
                 pre_emphasis_ignored=pe_ignored,
+                source_provider=chosen_provider or ("musicbrainz" if whipper_release_id else None),
+                barcode=current_metadata.barcode or getattr(chosen_rel, "barcode", None) or getattr(insp, "barcode", None),
+                label=current_metadata.label or getattr(chosen_rel, "label", None) or getattr(insp, "label", None),
+                matrix_info=current_metadata.matrix_info or getattr(chosen_rel, "matrix_info", None) or getattr(insp, "matrix_info", None),
+                discogs_release_id=current_metadata.discogs_release_id or dg_rel_id,
+                discogs_artist_id=current_metadata.discogs_artist_id,
+                track_isrcs=merged_isrcs,
             )
-        elif pe_tracks != current_metadata.pre_emphasis_tracks or pe_ignored != current_metadata.pre_emphasis_ignored:
+        elif (
+            pe_tracks != current_metadata.pre_emphasis_tracks
+            or pe_ignored != current_metadata.pre_emphasis_ignored
+            or merged_isrcs != current_metadata.track_isrcs
+            or (getattr(insp, "barcode", None) and not current_metadata.barcode)
+        ):
             metadata = current_metadata.model_copy(
-                update={"pre_emphasis_tracks": pe_tracks, "pre_emphasis_ignored": pe_ignored}
+                update={
+                    "pre_emphasis_tracks": pe_tracks,
+                    "pre_emphasis_ignored": pe_ignored,
+                    "track_isrcs": merged_isrcs,
+                    "barcode": current_metadata.barcode or getattr(insp, "barcode", None),
+                }
             )
 
-        return True, chosen_id, metadata
+        return True, whipper_release_id, metadata
 
     def extract_and_validate(
         self,
@@ -294,6 +350,11 @@ class ExtractionService:
             "parse_whipper_track_statuses",
             ri_reports.parse_whipper_track_statuses,
         )
+        fn_parse_track_ar_details = getattr(
+            wf,
+            "parse_whipper_accuraterip_details",
+            ri_reports.parse_whipper_accuraterip_details,
+        )
         fn_flac_dur = getattr(wf, "get_flac_duration_seconds", val_flac.get_flac_duration_seconds)
         fn_val_seq = getattr(wf, "validate_track_sequence", val_tracks.validate_track_sequence)
 
@@ -405,7 +466,68 @@ class ExtractionService:
 
         health, ar_summary, _, _ = fn_parse_rep(log_path)
         track_ar_statuses = fn_parse_track_ar(log_path) if log_path else {}
+        track_ar_details = (
+            fn_parse_track_ar_details(log_path)
+            if (log_path and not log_synthesized)
+            else {}
+        )
         mismatched_tracks = sorted(t for t, st in track_ar_statuses.items() if st == "mismatch")
+
+        if log_synthesized:
+            logger.info(
+                "[AccurateRip] Verification skipped: synthesized partial stub log "
+                "(no whipper AccurateRip report)."
+            )
+        else:
+            ar_low = (ar_summary or "").lower()
+            all_no_match = bool(track_ar_statuses) and all(
+                st == "no_match" for st in track_ar_statuses.values()
+            )
+            is_ar_absent = any(
+                tok in ar_low
+                for tok in (
+                    "not present",
+                    "not in database",
+                    "not in accuraterip",
+                    "not found",
+                )
+            ) or all_no_match
+            if is_ar_absent:
+                logger.info(
+                    "[AccurateRip] Query completed: Disc not present in AccurateRip database (%s). "
+                    "Proceeding to CTDB verification.",
+                    ar_summary,
+                )
+            elif ar_summary and ar_summary != "Unknown":
+                logger.info("[AccurateRip] Summary: %s", ar_summary)
+
+            for t_num, st in sorted(track_ar_statuses.items()):
+                detail = track_ar_details.get(t_num) or {}
+                parts: List[str] = []
+                ver = detail.get("version")
+                conf = detail.get("confidence")
+                local_crc = detail.get("local_crc")
+                db_crc = detail.get("db_crc")
+                if st == "accurate":
+                    if conf:
+                        parts.append(f"confidence={conf}")
+                    crc_val = local_crc or db_crc
+                    if crc_val:
+                        parts.append(f"CRC32={crc_val}")
+                    ver_txt = f" {ver}" if ver else ""
+                    suffix = f" ({', '.join(parts)})" if parts else ""
+                    logger.info("[AccurateRip] Track %02d: Verified%s%s.", t_num, ver_txt, suffix)
+                elif st == "mismatch":
+                    if local_crc:
+                        parts.append(f"local={local_crc}")
+                    if db_crc:
+                        parts.append(f"DB={db_crc}")
+                    if conf:
+                        parts.append(f"confidence={conf}")
+                    suffix = f" ({', '.join(parts)})" if parts else ""
+                    logger.warning("[AccurateRip] Track %02d: AccurateRip CRC mismatch%s.", t_num, suffix)
+                elif st == "no_match":
+                    logger.debug("[AccurateRip] Track %02d: Not present in AccurateRip database.", t_num)
 
         cue_pre = parse_cue_pre_emphasis(cue_path) if cue_path else []
         log_pre = parse_whipper_log_pre_emphasis(log_path) if log_path else []
@@ -549,6 +671,7 @@ class ExtractionService:
                 mbid,
                 is_detached,
             )
+            resolved_provider = current_metadata.source_provider or ("musicbrainz" if mbid else None)
             metadata = AlbumMetadata(
                 artist=final_artist,
                 album=final_album,
@@ -558,7 +681,7 @@ class ExtractionService:
                 musicbrainz_id=mbid,
                 musicbrainz_url=mb_url,
                 musicbrainz_lookup_url=lookup_url,
-                discogs_url=discogs_url,
+                discogs_url=discogs_url or current_metadata.discogs_url,
                 year=current_metadata.year,
                 genre=current_metadata.genre,
                 country=current_metadata.country,
@@ -568,6 +691,13 @@ class ExtractionService:
                 clear_musicbrainz_release_id=is_detached,
                 pre_emphasis_tracks=final_pre_tracks,
                 pre_emphasis_ignored=final_pre_ignored,
+                source_provider=resolved_provider,
+                barcode=current_metadata.barcode,
+                label=current_metadata.label,
+                matrix_info=current_metadata.matrix_info,
+                discogs_release_id=current_metadata.discogs_release_id,
+                discogs_artist_id=current_metadata.discogs_artist_id,
+                track_isrcs=current_metadata.track_isrcs,
             )
 
         url_toc = ri_reports.parse_toc_from_mb_lookup_url(metadata.musicbrainz_lookup_url)

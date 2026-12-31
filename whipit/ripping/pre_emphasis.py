@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from whipit.config import release_drive_locks
+from whipit.metadata.discid import CdrdaoSubcodeMetadata, parse_cdrdao_subcode_metadata
 from whipit.models import DiscTOCInfo
 from whipit.ripping.raw import _RE_TOC_TRACK, _terminate_proc_group
 from whipit.ripping.reports import parse_cdrdao_toc_info
@@ -41,6 +42,7 @@ class PreEmphasisResult:
     timed_out: bool = False
     error_message: Optional[str] = None
     toc: Optional[DiscTOCInfo] = None
+    subcode: Optional[CdrdaoSubcodeMetadata] = None
 
     @property
     def has_pre_emphasis(self) -> bool:
@@ -175,8 +177,9 @@ def detect_pre_emphasis(
     timeout: float = 30.0,
     stall_timeout: float = 15.0,
     cancel_event: Optional[threading.Event] = None,
+    fast_toc: bool = True,
 ) -> PreEmphasisResult:
-    """Executes cdrdao read-toc (including subchannel scan) to detect CD pre-emphasis flags."""
+    """Executes cdrdao read-toc to detect CD pre-emphasis flags and subcode metadata."""
     if cancel_event and cancel_event.is_set():
         return PreEmphasisResult(scan_performed=False, cancelled=True, error_message="Pre-emphasis scan cancelled.")
 
@@ -192,7 +195,10 @@ def detect_pre_emphasis(
     try:
         with tempfile.TemporaryDirectory(prefix="whipit_preemp_") as tmpdir:
             toc_path = Path(tmpdir) / "disc.toc"
-            cmd = ["cdrdao", "read-toc", "--device", device_path, str(toc_path)]
+            cmd = ["cdrdao", "read-toc", "--device", device_path]
+            if fast_toc:
+                cmd.append("--fast-toc")
+            cmd.append(str(toc_path))
             logger.debug("[%s] Running pre-emphasis scan: %s", device_path, cmd)
 
             proc = subprocess.Popen(
@@ -274,17 +280,19 @@ def detect_pre_emphasis(
             if not cancelled and not timed_out and rc == 0 and toc_path.exists() and toc_path.stat().st_size > 0:
                 tracks = parse_cdrdao_pre_emphasis_toc(toc_path)
                 toc_info = parse_cdrdao_toc_info(toc_path)
+                subcode_info = parse_cdrdao_subcode_metadata(toc_path)
                 return PreEmphasisResult(
                     tracks=tracks,
                     source="Disc TOC / Subcode" if tracks else None,
                     scan_performed=True,
                     toc=toc_info,
+                    subcode=subcode_info if subcode_info.has_meaningful_data else None,
                 )
 
             if not cancelled and not timed_out and rc != 0 and not error_msg:
                 error_msg = f"cdrdao read-toc exited with status {rc}"
             return PreEmphasisResult(
-                scan_performed=True,
+                scan_performed=not (cancelled or timed_out),
                 cancelled=cancelled,
                 timed_out=timed_out,
                 error_message=error_msg,

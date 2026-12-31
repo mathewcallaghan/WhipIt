@@ -29,6 +29,7 @@ from whipit.models import AlbumMetadata, WorkflowResult
 from whipit.net.ctdb import prune_ctdb_cache
 from whipit.recovery import RecoveryCoordinator
 from whipit.ripping.identify import DiscInspectionResult, inspect_disc
+from whipit.services.metadata_aggregator_service import MetadataAggregatorService
 from whipit.state_store import ManifestStore
 from whipit.ui.base import LogLevel
 from whipit.ui.gui.adapter import GuiInteractionAdapter
@@ -263,6 +264,7 @@ class CalibrationWorker(QThread):
 
 class ReleaseDetailsWorker(QThread):
     details_found = pyqtSignal(str, str, list, object, object)
+    enriched_details = pyqtSignal(str, object)
 
     def __init__(
         self,
@@ -273,6 +275,9 @@ class ReleaseDetailsWorker(QThread):
         expected_tracks: Optional[int] = None,
         disc_number: Optional[int] = None,
         disc_id: Optional[str] = None,
+        source_provider: str = "musicbrainz",
+        external_id: Optional[str] = None,
+        cat_no: Optional[str] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -283,6 +288,9 @@ class ReleaseDetailsWorker(QThread):
         self.expected_tracks = expected_tracks
         self.disc_number = disc_number
         self.disc_id = disc_id
+        self.source_provider = source_provider
+        self.external_id = external_id
+        self.cat_no = cat_no
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -298,18 +306,23 @@ class ReleaseDetailsWorker(QThread):
             self.disc_id,
         )
         try:
-            details = fetch_release_details(
+            details = MetadataAggregatorService().enrich_release_details(
                 self.mbid,
+                source_provider=self.source_provider,
+                external_id=self.external_id,
                 barcode=self.barcode,
+                cat_no=self.cat_no,
                 artist=self.artist,
                 title=self.title,
                 expected_tracks=self.expected_tracks,
                 disc_number=self.disc_number,
                 disc_id=self.disc_id,
+                mb_details_fn=fetch_release_details,
             )
             logger.debug(
-                "ReleaseDetailsWorker resolved (mbid=%s tracks=%d disc=%s/%s cancelled=%s)",
+                "ReleaseDetailsWorker resolved (mbid=%s provider=%s tracks=%d disc=%s/%s cancelled=%s)",
                 self.mbid,
+                details.source_provider or self.source_provider,
                 len(details.tracks),
                 details.disc_number,
                 details.total_discs,
@@ -323,8 +336,59 @@ class ReleaseDetailsWorker(QThread):
                     details.disc_number,
                     details.total_discs,
                 )
+                self.enriched_details.emit(self.mbid, details)
         except Exception as exc:
             logger.debug("ReleaseDetailsWorker failed for %s: %s", self.mbid, exc)
+
+
+class BarcodeLookupWorker(QThread):
+    lookup_completed = pyqtSignal(str, object)
+
+    def __init__(
+        self,
+        query: str,
+        expected_tracks: Optional[int] = None,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.query = query.strip()
+        self.expected_tracks = expected_tracks
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        logger.debug("BarcodeLookupWorker cancel requested (query=%r)", self.query)
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        logger.debug(
+            "BarcodeLookupWorker starting (query=%r expected_tracks=%s)",
+            self.query,
+            self.expected_tracks,
+        )
+        try:
+            res = MetadataAggregatorService().resolve_by_barcode(
+                self.query,
+                expected_tracks=self.expected_tracks,
+                cancel_event=self._cancel_event,
+                timeout=12.0,
+            )
+        except Exception as exc:
+            logger.exception("BarcodeLookupWorker failed for query=%r", self.query)
+            from whipit.services.metadata_aggregator_service import AggregatedMetadataResult
+
+            res = AggregatedMetadataResult(
+                failed_providers={"lookup": str(exc)},
+                warnings=[f"Barcode lookup failed: {exc}"],
+            )
+        logger.debug(
+            "BarcodeLookupWorker finished (query=%r provider=%s releases=%d cancelled=%s)",
+            self.query,
+            res.source_provider,
+            len(res.releases),
+            self._cancel_event.is_set(),
+        )
+        if not self._cancel_event.is_set():
+            self.lookup_completed.emit(self.query, res)
 
 
 class IdentifyWorker(QThread):
@@ -531,6 +595,7 @@ class RipWorker(QThread):
 
 
 __all__ = [
+    "BarcodeLookupWorker",
     "CalibrationWorker",
     "CloseWorker",
     "CoverArtWorker",

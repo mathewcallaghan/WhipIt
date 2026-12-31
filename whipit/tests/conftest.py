@@ -166,6 +166,8 @@ def no_real_drive_hardware_actions(monkeypatch):
             continue
         if hasattr(mod, "release_drive_locks"):
             monkeypatch.setattr(mod, "release_drive_locks", lambda *a, **k: None)
+        if hasattr(mod, "reset_optical_drive"):
+            monkeypatch.setattr(mod, "reset_optical_drive", lambda *a, **k: True)
         if hasattr(mod, "eject_drive"):
             monkeypatch.setattr(mod, "eject_drive", lambda *a, **k: None)
         if hasattr(mod, "close_tray"):

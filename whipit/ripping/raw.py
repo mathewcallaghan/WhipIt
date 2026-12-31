@@ -1,4 +1,4 @@
-"""Emergency raw sector extraction fallback using cdrdao (--paranoia-mode 1) and FLAC slicing."""
+"""Emergency raw sector extraction fallback using cdrdao (--paranoia-mode 0) and FLAC slicing."""
 
 from __future__ import annotations
 
@@ -16,6 +16,13 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from whipit.config import release_drive_locks
+from whipit.ripping.whipper import (
+    DriveStallEvent,
+    PreExtractionEvent,
+    TrackProgressEvent,
+    WhipperEvent,
+)
+from whipit.services.drive_service import reset_optical_drive
 from whipit.validation.flac import write_flac_tags
 
 logger = logging.getLogger(__name__)
@@ -27,6 +34,19 @@ RAW_WARNING_TAG = "Extracted via raw sector recovery pass"
 _RE_TOC_TRACK = re.compile(r"^\s*TRACK\s+(\S+)", re.IGNORECASE)
 _RE_TOC_FILE = re.compile(r'^\s*(?:AUDIOFILE|FILE)\s+"([^"]+)"\s*(.*)$', re.IGNORECASE)
 _RE_MSF = re.compile(r"^(\d+):(\d{1,2}):(\d{1,2})$")
+_RE_CDRDAO_TOC_ROW = re.compile(
+    r"^\s*(\d+)\s+AUDIO\b.*?\(\s*(\d+)\s*\)\s+\d+:\d{2}:\d{2}\(\s*(\d+)\s*\)",
+    re.IGNORECASE,
+)
+_RE_CDRDAO_COPY_RANGE = re.compile(
+    r"Copying audio tracks\s+(\d+)-(\d+):.*?length\s+(\d+:\d{2}:\d{2})",
+    re.IGNORECASE,
+)
+_RE_CDRDAO_TRACK_START = re.compile(
+    r"^Track\s+(\d+)\.\.\.(?:\s*(\d{1,3}:\d{2}:\d{2}))?",
+    re.IGNORECASE,
+)
+_RE_CDRDAO_TIMECODE = re.compile(r"^(\d{1,3}:\d{2}:\d{2})$")
 
 
 @dataclass(frozen=True)
@@ -46,14 +66,19 @@ class RawExtractionResult:
     error_message: Optional[str] = None
 
 
-def _msf_to_bytes(time_spec: str) -> Optional[int]:
+def _msf_to_frames(time_spec: str) -> Optional[int]:
     if time_spec == "0":
         return 0
     m = _RE_MSF.fullmatch(time_spec.strip())
     if not m:
         return None
     mins, secs, frames = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    return ((mins * 60 + secs) * CD_FRAMES_PER_SEC + frames) * CD_FRAME_BYTES
+    return (mins * 60 + secs) * CD_FRAMES_PER_SEC + frames
+
+
+def _msf_to_bytes(time_spec: str) -> Optional[int]:
+    frames = _msf_to_frames(time_spec)
+    return frames * CD_FRAME_BYTES if frames is not None else None
 
 
 def _parse_offset_token(offset_spec: str) -> Optional[int]:
@@ -133,7 +158,7 @@ def _terminate_proc_group(proc: subprocess.Popen) -> None:
         except (ProcessLookupError, OSError):
             pass
         try:
-            proc.wait(timeout=1.5)
+            proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -158,12 +183,38 @@ class RawSectorExtractor:
         device_path: str,
         speed: Optional[int] = None,
         output_callback: Optional[Callable[[str], None]] = None,
+        event_callback: Optional[Callable[[WhipperEvent], None]] = None,
+        stall_warn_seconds: float = 30.0,
         stall_timeout_seconds: float = 60.0,
+        heartbeat_interval_seconds: float = 5.0,
+        drive_offset: int = 0,
     ) -> None:
         self.device_path = device_path
         self.speed = speed
         self.output_callback = output_callback or (lambda _line: None)
+        self.event_callback = event_callback
+        self.stall_warn_seconds = stall_warn_seconds
         self.stall_timeout_seconds = stall_timeout_seconds
+        self.heartbeat_interval_seconds = heartbeat_interval_seconds
+        self.drive_offset = int(drive_offset)
+
+    @staticmethod
+    def _get_active_wchan(proc: subprocess.Popen) -> Optional[str]:
+        if proc.poll() is not None:
+            return None
+        wchan_file = Path("/proc") / str(proc.pid) / "wchan"
+        try:
+            if wchan_file.exists():
+                wchan = wchan_file.read_text(errors="ignore").strip()
+                if wchan and wchan != "0":
+                    return wchan
+        except OSError:
+            pass
+        return None
+
+    def _emit_event(self, event: WhipperEvent) -> None:
+        if self.event_callback is not None:
+            self.event_callback(event)
 
     def _run_cdrdao(
         self,
@@ -176,21 +227,28 @@ class RawSectorExtractor:
             "read-cd",
             "--read-raw",
             "--paranoia-mode",
-            "1",
+            "0",
             "--device",
             self.device_path,
         ]
         if self.speed:
-            cmd.extend(["--speed", str(int(self.speed))])
+            cmd.extend(["--rspeed", str(int(self.speed))])
         cmd.extend(["--datafile", str(bin_path), str(toc_path)])
 
+        logger.debug(
+            "[RawSectorExtractor] Spawning cdrdao: device=%s speed=%s cmd=%s cwd=%s",
+            self.device_path,
+            self.speed,
+            cmd,
+            bin_path.parent,
+        )
         proc = subprocess.Popen(
             cmd,
             cwd=bin_path.parent,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
+            text=False,
+            bufsize=0,
             start_new_session=True,
         )
 
@@ -200,9 +258,37 @@ class RawSectorExtractor:
             if not proc.stdout:
                 line_queue.put(None)
                 return
+            raw_out = proc.stdout
+            buf = bytearray()
             try:
-                for ln in iter(proc.stdout.readline, ""):
-                    line_queue.put(ln)
+                while True:
+                    chunk = raw_out.read1(4096) if hasattr(raw_out, "read1") else raw_out.read(4096)
+                    if not chunk:
+                        break
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8", errors="replace")
+                    buf.extend(chunk)
+                    while True:
+                        idx_r = buf.find(b"\r")
+                        idx_n = buf.find(b"\n")
+                        if idx_r == -1 and idx_n == -1:
+                            break
+                        if idx_r != -1 and idx_n != -1:
+                            split_idx = min(idx_r, idx_n)
+                        else:
+                            split_idx = idx_r if idx_r != -1 else idx_n
+                        segment = bytes(buf[:split_idx])
+                        if split_idx == idx_r and split_idx + 1 < len(buf) and buf[split_idx + 1] == 10:
+                            del buf[: split_idx + 2]
+                        else:
+                            del buf[: split_idx + 1]
+                        text_line = segment.decode("utf-8", errors="replace").strip()
+                        if text_line:
+                            line_queue.put(text_line + "\n")
+                if buf:
+                    tail_line = bytes(buf).decode("utf-8", errors="replace").strip()
+                    if tail_line:
+                        line_queue.put(tail_line + "\n")
             except Exception:
                 pass
             finally:
@@ -212,9 +298,150 @@ class RawSectorExtractor:
         reader_t.start()
 
         last_output = time.monotonic()
+        last_heartbeat_time = last_output
+        last_timecode_log = 0.0
+        last_progress_emit = 0.0
+        last_bin_time = last_output
+        last_bin_bytes = 0
+        last_speed_x: Optional[float] = None
+        warned_stall = False
         was_cancelled = False
         was_stalled = False
         tail_lines: List[str] = []
+
+        track_spans: dict[int, Tuple[int, int]] = {}
+        first_track = 1
+        total_tracks = 0
+        total_frames = 0
+        current_track: Optional[int] = None
+
+        def _read_bin_bytes() -> int:
+            try:
+                return bin_path.stat().st_size if bin_path.exists() else 0
+            except OSError:
+                return 0
+
+        def _sample_speed(now_ts: float, cur_bytes: int) -> Optional[float]:
+            nonlocal last_bin_time, last_bin_bytes, last_speed_x
+            dt = now_ts - last_bin_time
+            if dt >= 1.0 and cur_bytes > last_bin_bytes:
+                spd = (cur_bytes - last_bin_bytes) / (dt * 176400.0)
+                last_bin_time = now_ts
+                last_bin_bytes = cur_bytes
+                if 0.1 <= spd <= 48.0:
+                    last_speed_x = round(spd, 1)
+            elif last_bin_bytes == 0 and cur_bytes > 0:
+                last_bin_bytes = cur_bytes
+                last_bin_time = now_ts
+            return last_speed_x
+
+        def _compute_percent(pos_frames: Optional[int], cur_bytes: int) -> float:
+            if current_track is not None and current_track in track_spans:
+                tr_start, tr_len = track_spans[current_track]
+                if tr_len > 0:
+                    if pos_frames is not None:
+                        if pos_frames <= tr_len + 150:
+                            return min(100.0, (pos_frames * 100.0) / tr_len)
+                        if tr_start <= pos_frames <= tr_start + tr_len + 150:
+                            return min(100.0, ((pos_frames - tr_start) * 100.0) / tr_len)
+                    if cur_bytes > 0:
+                        bin_frames = cur_bytes // CD_FRAME_BYTES
+                        return max(0.0, min(100.0, ((bin_frames - tr_start) * 100.0) / tr_len))
+            if total_frames > 0:
+                if cur_bytes > 0:
+                    return min(100.0, ((cur_bytes // CD_FRAME_BYTES) * 100.0) / total_frames)
+                if pos_frames is not None:
+                    return min(100.0, (pos_frames * 100.0) / total_frames)
+            return 0.0
+
+        def _handle_line(ln_text: str, now_ts: float) -> None:
+            nonlocal first_track, total_tracks, total_frames, current_track
+            nonlocal last_timecode_log, last_progress_emit
+            clean = ln_text.strip()
+            if not clean:
+                return
+            tail_lines.append(ln_text)
+            if len(tail_lines) > 200:
+                tail_lines.pop(0)
+
+            m_tc = _RE_CDRDAO_TIMECODE.fullmatch(clean)
+            if m_tc:
+                pos_frames = _msf_to_frames(m_tc.group(1))
+                cur_bytes = _read_bin_bytes()
+                spd_x = _sample_speed(now_ts, cur_bytes)
+                pct = _compute_percent(pos_frames, cur_bytes)
+                eff_tot = total_tracks or (max(track_spans) if track_spans else 0)
+                if now_ts - last_progress_emit >= 0.5:
+                    last_progress_emit = now_ts
+                    self.output_callback(ln_text)
+                    if current_track is not None and eff_tot > 0:
+                        self._emit_event(
+                            TrackProgressEvent(
+                                current_track=current_track,
+                                total_tracks=eff_tot,
+                                percent=pct,
+                                phase="Raw Rescue",
+                                speed_x=spd_x,
+                            )
+                        )
+                if now_ts - last_timecode_log >= 5.0:
+                    last_timecode_log = now_ts
+                    tr_label = f"Track {current_track}/{eff_tot}" if (current_track and eff_tot) else "Extracting"
+                    mb_done = cur_bytes / (1024.0 * 1024.0)
+                    spd_note = f" @ {spd_x:.1f}x" if spd_x is not None else ""
+                    logger.debug(
+                        "[cdrdao %s] %s: %s (%.0f%%, %.1f MB%s)",
+                        self.device_path,
+                        tr_label,
+                        clean,
+                        pct,
+                        mb_done,
+                        spd_note,
+                    )
+                return
+
+            logger.debug("[cdrdao %s] %s", self.device_path, clean)
+            self.output_callback(ln_text)
+
+            m_row = _RE_CDRDAO_TOC_ROW.match(clean)
+            if m_row:
+                t_num = int(m_row.group(1))
+                track_spans[t_num] = (int(m_row.group(2)), int(m_row.group(3)))
+                total_tracks = max(total_tracks, len(track_spans))
+                return
+
+            m_copy = _RE_CDRDAO_COPY_RANGE.search(clean)
+            if m_copy:
+                first_track = int(m_copy.group(1))
+                last_tr = int(m_copy.group(2))
+                total_tracks = max(1, last_tr - first_track + 1)
+                parsed_frames = _msf_to_frames(m_copy.group(3))
+                if parsed_frames:
+                    total_frames = parsed_frames
+                return
+
+            m_tr = _RE_CDRDAO_TRACK_START.match(clean)
+            if m_tr:
+                current_track = int(m_tr.group(1))
+                eff_tot = total_tracks or (max(track_spans) if track_spans else current_track)
+                pos_frames = _msf_to_frames(m_tr.group(2)) if m_tr.group(2) else None
+                cur_bytes = _read_bin_bytes()
+                pct = _compute_percent(pos_frames, cur_bytes)
+                spd_x = _sample_speed(now_ts, cur_bytes)
+                last_progress_emit = now_ts
+                self._emit_event(
+                    TrackProgressEvent(
+                        current_track=current_track,
+                        total_tracks=max(eff_tot, current_track),
+                        percent=pct,
+                        phase="Raw Rescue",
+                        speed_x=spd_x,
+                    )
+                )
+                return
+
+            if "reading toc" in clean.lower():
+                self._emit_event(PreExtractionEvent(phase="Raw Rescue: Reading TOC & track table..."))
 
         try:
             while True:
@@ -226,30 +453,85 @@ class RawSectorExtractor:
                 except queue.Empty:
                     if proc.poll() is not None:
                         reader_t.join(timeout=1.0)
+                        drain_ts = time.monotonic()
                         while not line_queue.empty():
                             leftover = line_queue.get_nowait()
                             if leftover:
-                                tail_lines.append(leftover)
-                                self.output_callback(leftover)
+                                _handle_line(leftover, drain_ts)
                         break
-                    if time.monotonic() - last_output >= self.stall_timeout_seconds:
+                    now = time.monotonic()
+                    elapsed_silent = now - last_output
+                    if elapsed_silent >= self.stall_timeout_seconds:
                         was_stalled = True
+                        logger.debug(
+                            "[RawSectorExtractor] Stall timeout reached (%.1fs, track=%s, device=%s). Terminating cdrdao.",
+                            elapsed_silent,
+                            current_track,
+                            self.device_path,
+                        )
                         break
+                    if (
+                        self.stall_timeout_seconds > self.stall_warn_seconds
+                        and elapsed_silent >= self.stall_warn_seconds
+                        and not warned_stall
+                    ):
+                        warned_stall = True
+                        wchan = self._get_active_wchan(proc)
+                        logger.debug(
+                            "[RawSectorExtractor] Stall warning threshold reached (%.1fs, track=%s, device=%s, wchan=%s)",
+                            elapsed_silent,
+                            current_track,
+                            self.device_path,
+                            wchan,
+                        )
+                        self._emit_event(
+                            DriveStallEvent(
+                                seconds_stalled=elapsed_silent,
+                                wchan=wchan,
+                                track_number=current_track,
+                            )
+                        )
+                    if (
+                        elapsed_silent >= self.heartbeat_interval_seconds
+                        and (now - last_heartbeat_time) >= self.heartbeat_interval_seconds
+                    ):
+                        last_heartbeat_time = now
+                        wchan = self._get_active_wchan(proc)
+                        wchan_note = f", wchan={wchan}" if wchan else ""
+                        logger.debug(
+                            "[RawSectorExtractor] Waiting for drive sector response on %s (%ds elapsed%s)...",
+                            self.device_path,
+                            int(elapsed_silent),
+                            wchan_note,
+                        )
+                        self.output_callback(
+                            f"[RawSectorExtractor] Waiting for drive sector response on "
+                            f"{self.device_path} ({int(elapsed_silent)}s elapsed{wchan_note})...\n"
+                        )
                     continue
 
                 if ln is None:
                     break
-                last_output = time.monotonic()
-                tail_lines.append(ln)
-                if len(tail_lines) > 200:
-                    tail_lines.pop(0)
-                self.output_callback(ln)
+                now = time.monotonic()
+                last_output = now
+                last_heartbeat_time = now
+                warned_stall = False
+                _handle_line(ln, now)
         finally:
             _terminate_proc_group(proc)
-            if was_cancelled or was_stalled:
+            if was_cancelled or was_stalled or proc.returncode != 0:
                 release_drive_locks(self.device_path)
+                reset_optical_drive(self.device_path)
 
         rc = proc.returncode if proc.returncode is not None else 1
+        logger.debug(
+            "[RawSectorExtractor] Finished device=%s rc=%s cancelled=%s stalled=%s bin_bytes=%d",
+            self.device_path,
+            rc,
+            was_cancelled,
+            was_stalled,
+            _read_bin_bytes(),
+        )
         return rc, was_cancelled, was_stalled, "".join(tail_lines[-20:]).strip()
 
     def _encode_slice_to_flac(
@@ -281,30 +563,72 @@ class RawSectorExtractor:
             stderr=subprocess.PIPE,
         )
         try:
-            assert proc.stdin is not None
+            stdin = proc.stdin
+            assert stdin is not None
+
+            def _write_silence(num_bytes: int) -> bool:
+                if num_bytes <= 0:
+                    return True
+                zeros = b"\x00" * min(65536, num_bytes)
+                rem = num_bytes
+                while rem > 0:
+                    if cancel_event and cancel_event.is_set():
+                        proc.terminate()
+                        return False
+                    step = min(len(zeros), rem)
+                    stdin.write(zeros if step == len(zeros) else zeros[:step])
+                    rem -= step
+                return True
+
+            byte_shift = self.drive_offset * 4
             with open(bin_path, "rb") as bin_fh:
                 for offset, length in track_slice.segments:
                     if offset >= bin_size:
                         continue
-                    available = bin_size - offset
-                    to_read = available if length is None else min(length, available)
-                    to_read -= to_read % 4
-                    if to_read <= 0:
+                    target_len = (bin_size - offset) if length is None else length
+                    target_len -= target_len % 4
+                    if target_len <= 0:
                         continue
-                    bin_fh.seek(offset)
-                    remaining = to_read
-                    while remaining > 0:
-                        if cancel_event and cancel_event.is_set():
-                            proc.terminate()
-                            return False
-                        chunk = bin_fh.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        usable = len(chunk) - (len(chunk) % 4)
-                        if usable > 0:
-                            proc.stdin.write(chunk[:usable])
-                        remaining -= len(chunk)
-            proc.stdin.close()
+
+                    raw_start = offset + byte_shift
+                    raw_end = raw_start + target_len
+
+                    pad_lead = min(target_len, max(0, -raw_start))
+                    pad_lead -= pad_lead % 4
+
+                    read_start = max(0, raw_start)
+                    read_end = min(bin_size, raw_end)
+                    to_read = max(0, read_end - read_start)
+                    to_read -= to_read % 4
+
+                    pad_trail = max(0, target_len - pad_lead - to_read)
+                    pad_trail -= pad_trail % 4
+
+                    if not _write_silence(pad_lead):
+                        return False
+
+                    bytes_read = 0
+                    if to_read > 0:
+                        bin_fh.seek(read_start)
+                        remaining = to_read
+                        while remaining > 0:
+                            if cancel_event and cancel_event.is_set():
+                                proc.terminate()
+                                return False
+                            chunk = bin_fh.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            usable = len(chunk) - (len(chunk) % 4)
+                            if usable > 0:
+                                stdin.write(chunk[:usable])
+                                bytes_read += usable
+                            remaining -= len(chunk)
+
+                    actual_trail = max(0, target_len - pad_lead - bytes_read)
+                    actual_trail -= actual_trail % 4
+                    if not _write_silence(actual_trail):
+                        return False
+            stdin.close()
             _, _err = proc.communicate(timeout=120.0)
             return proc.returncode == 0 and out_flac.exists() and out_flac.stat().st_size > 0
         except Exception:
@@ -339,7 +663,7 @@ class RawSectorExtractor:
                 return RawExtractionResult(
                     success=False,
                     stalled=True,
-                    error_message="cdrdao raw extraction stalled waiting for drive.",
+                    error_message="cdrdao raw extraction stalled waiting for optical drive.",
                 )
             if rc != 0 or not bin_path.exists() or not toc_path.exists():
                 return RawExtractionResult(
@@ -360,6 +684,17 @@ class RawSectorExtractor:
                 if cancel_event and cancel_event.is_set():
                     return RawExtractionResult(success=False, cancelled=True, error_message="Raw extraction cancelled.")
                 out_flac = stage_dir / f"{track_slice.track_number:02d}.flac"
+                logger.debug(
+                    "[RawSectorExtractor] Encoding raw track %d/%d to %s",
+                    track_slice.track_number,
+                    len(slices),
+                    out_flac.name,
+                )
+                self._emit_event(
+                    PreExtractionEvent(
+                        phase=f"Raw Rescue: Encoding track {track_slice.track_number} of {len(slices)} to FLAC..."
+                    )
+                )
                 self.output_callback(f"Encoding raw track {track_slice.track_number} to {out_flac.name}...\n")
                 if not self._encode_slice_to_flac(bin_path, bin_size, track_slice, out_flac, cancel_event):
                     if cancel_event and cancel_event.is_set():

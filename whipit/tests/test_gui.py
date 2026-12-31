@@ -311,6 +311,15 @@ def test_override_checkboxes_have_plain_labels_tooltips_and_auto_uncataloged(win
     win._on_identify_finished(uncat, silent=True)
     assert win.unknown_chk.isChecked() is True
 
+    uncat_neutral = DiscInspectionResult(
+        success=False,
+        tracks_count=10,
+        error_message="Disc detected, but no metadata was found in checked databases (MusicBrainz, Discogs).",
+    )
+    win._on_identify_finished(uncat_neutral, silent=True)
+    assert win.unknown_chk.isChecked() is True
+    assert win.drive_panel.uncataloged_badge.isHidden() is False
+
     cat = DiscInspectionResult(
         success=True,
         artist="Radiohead",
@@ -320,6 +329,52 @@ def test_override_checkboxes_have_plain_labels_tooltips_and_auto_uncataloged(win
     )
     win._on_identify_finished(cat, silent=True)
     assert win.unknown_chk.isChecked() is False
+
+
+def test_drive_panel_barcode_lookup_button_and_result(qapp, monkeypatch) -> None:
+    from whipit.models import ReleaseOption, TrackInfo
+    from whipit.services.metadata_aggregator_service import AggregatedMetadataResult
+    from whipit.ui.gui.drive_panel import DrivePanel
+
+    panel = DrivePanel(device="/dev/sr0")
+    assert panel.lookup_barcode_btn.icon().isNull() is False
+    assert panel.lookup_barcode_btn.width() <= 40
+    assert "barcode" in panel.lookup_barcode_btn.toolTip().lower()
+
+    panel.session.has_pre_emphasis = True
+    panel.session.pre_emphasis_tracks = [1]
+    monkeypatch.setattr(panel, "_fetch_cover_art", lambda *a, **kw: None)
+
+    rel1 = ReleaseOption(
+        mbid="11111111-2222-3333-4444-555555555555",
+        source_provider="musicbrainz",
+        artist="Massive Attack",
+        title="Mezzanine",
+        barcode="0724384559922",
+        year="1998",
+        tracks=[TrackInfo(number=1, title="Angel", duration="06:19")],
+    )
+    rel2 = ReleaseOption(
+        mbid="22222222-2222-3333-4444-555555555555",
+        source_provider="musicbrainz",
+        artist="Massive Attack",
+        title="Mezzanine",
+        country="US",
+        tracks=[TrackInfo(number=1, title="Angel", duration="06:19")],
+    )
+    agg = AggregatedMetadataResult(
+        releases=[rel1, rel2],
+        source_provider="musicbrainz",
+        checked_providers=["musicbrainz"],
+    )
+    panel._on_barcode_lookup_finished("0724384559922", agg)
+    assert panel.session.artist == "Massive Attack"
+    assert panel.session.has_pre_emphasis is True
+    assert panel.track_table.rowCount() == 1
+    assert panel.unknown_chk.isChecked() is True
+    assert panel.release_combo_row.isHidden() is False
+    assert panel.uncataloged_badge.isHidden() is False
+    assert "Barcode" in panel.uncataloged_badge.text()
 
 
 def test_preferences_dialog_opus_bitrate_roundtrip_and_toggle(qapp, temp_env):

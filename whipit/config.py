@@ -10,7 +10,7 @@ import re
 import shutil
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Any, List, Optional, Tuple
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -25,6 +25,8 @@ from whipit.naming import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_GITHUB_REPO = "mathewcallaghan/WhipIt"
+DEFAULT_METADATA_PROVIDERS: Tuple[str, ...] = ("musicbrainz", "discogs", "cdtext")
+SUPPORTED_METADATA_PROVIDERS: Tuple[str, ...] = ("musicbrainz", "discogs", "cdtext", "acoustid")
 
 # --- Linux CD-ROM ioctls & Status Constants (Bound early) ---
 CDROM_DRIVE_STATUS: int = 0x5326
@@ -134,6 +136,11 @@ class UserPreferences(BaseModel):
     auto_eject: bool = True
     debug_mode: bool = False
     enable_ctdb_repair: bool = True
+    metadata_providers: List[str] = Field(default_factory=lambda: list(DEFAULT_METADATA_PROVIDERS))
+    enable_discogs_enrichment: bool = True
+    enable_acoustid_fallback: bool = True
+    discogs_token: Optional[str] = None
+    acoustid_api_key: Optional[str] = None
 
     @field_validator("flac_root", "opus_root", mode="after")
     @classmethod
@@ -169,6 +176,34 @@ class UserPreferences(BaseModel):
         if v is not None and not -10000 <= v <= 10000:
             raise ValueError(f"offset_override must be between -10000 and 10000, got {v}")
         return v
+
+    @field_validator("metadata_providers", mode="after")
+    @classmethod
+    def _validate_metadata_providers(cls, v: List[str]) -> List[str]:
+        seen: List[str] = []
+        for item in v:
+            name = str(item or "").strip().lower()
+            if name in SUPPORTED_METADATA_PROVIDERS and name not in seen:
+                seen.append(name)
+        return seen or list(DEFAULT_METADATA_PROVIDERS)
+
+    @field_validator("discogs_token", "acoustid_api_key", mode="before")
+    @classmethod
+    def _validate_api_secret(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        raw = str(v)
+        if re.search(r"[\x00-\x1f\x7f]", raw):
+            raise ValueError("API token or key must not contain control or newline characters")
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 512:
+            raise ValueError("API token or key exceeds maximum length (512 characters)")
+        return cleaned
+
+    def configured_secrets(self) -> Tuple[str, ...]:
+        return tuple(s for s in (self.discogs_token, self.acoustid_api_key) if s)
 
 
 def get_settings_file() -> Path:

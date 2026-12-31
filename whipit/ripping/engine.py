@@ -30,8 +30,8 @@ from whipit.config import (
 )
 from whipit.inhibit import unmount_cdda_device
 from whipit.ripping.calibration import CalibrationStatus, calibrate_drive
-from whipit.ripping.raw import RawSectorExtractor
-from whipit.ripping.whipper import WhipperRunner, WhipperStreamParser
+from whipit.ripping.raw import RawExtractionResult, RawSectorExtractor
+from whipit.ripping.whipper import WhipperResult, WhipperRunner, WhipperStreamParser
 from whipit.ui.base import (
     DiscPromptAction,
     DiscPromptResult,
@@ -140,6 +140,94 @@ class RippingEngine:
 
         return False, effective_offset
 
+    def _run_raw_sector_recovery(
+        self,
+        stalled_devices: Set[str],
+        preserve_whipper_log: bool = False,
+        effective_offset: Optional[int] = None,
+    ) -> Tuple[RawExtractionResult, int]:
+        self.ui.on_log(
+            LogLevel.HEADER,
+            f"Starting fast sequential sector rescue on {self.device_path}...",
+        )
+        self.stage_dir.mkdir(parents=True, exist_ok=True)
+        for item in self.stage_dir.iterdir():
+            if preserve_whipper_log and item.name == "whipper_exec.log":
+                continue
+            if item.is_dir():
+                shutil.rmtree(item, ignore_errors=True)
+            else:
+                item.unlink(missing_ok=True)
+
+        reset_optical_drive(self.device_path)
+        release_drive_locks(self.device_path)
+        disable_usb_autosuspend(self.device_path)
+        unmount_cdda_device(self.device_path)
+
+        capped_speed = min(self.speed, 4) if self.speed else 4
+        if self.cancel_event and self.cancel_event.is_set():
+            return (
+                RawExtractionResult(success=False, cancelled=True, error_message="Raw extraction cancelled."),
+                capped_speed,
+            )
+
+        ready = wait_for_disc_ready(self.device_path, timeout=15.0, ui=self.ui)
+        if self.cancel_event and self.cancel_event.is_set():
+            return (
+                RawExtractionResult(success=False, cancelled=True, error_message="Raw extraction cancelled."),
+                capped_speed,
+            )
+        if not ready:
+            msg = f"Optical drive {self.device_path} did not become ready after bus reset."
+            self.ui.on_log(LogLevel.ERROR, msg)
+            stalled_devices.add(self.device_path)
+            store_whipper_defeats_cache(self.device_path, False)
+            release_drive_locks(self.device_path)
+            reset_optical_drive(self.device_path)
+            return RawExtractionResult(success=False, stalled=True, error_message=msg), capped_speed
+
+        if self.speed != capped_speed:
+            self.ui.on_log(
+                LogLevel.INFO,
+                f"Capping raw sector recovery read speed to {capped_speed}x on {self.device_path}.",
+            )
+        self.speed = capped_speed
+
+        resolved_offset = (
+            effective_offset
+            if effective_offset is not None
+            else (
+                self.offset
+                if self.offset is not None
+                else get_stored_drive_offset(self.device_path)
+            )
+        )
+        raw_offset = int(resolved_offset) if resolved_offset is not None else 0
+        raw_extractor = RawSectorExtractor(
+            device_path=self.device_path,
+            speed=capped_speed,
+            output_callback=self.ui.on_whipper_output,
+            event_callback=self.ui.on_whipper_event,
+            drive_offset=raw_offset,
+        )
+        raw_res = raw_extractor.run_raw_extraction(
+            stage_dir=self.stage_dir,
+            cancel_event=self.cancel_event,
+        )
+        if not raw_res.success and not raw_res.cancelled:
+            self.ui.on_log(
+                LogLevel.ERROR,
+                f"Emergency raw sector recovery failed or stalled on {self.device_path}: "
+                f"{raw_res.error_message or 'Unknown error'}",
+            )
+            if raw_res.stalled:
+                stalled_devices.add(self.device_path)
+            store_whipper_defeats_cache(self.device_path, False)
+            release_drive_locks(self.device_path)
+            reset_optical_drive(self.device_path)
+            time.sleep(1.5)
+        return raw_res, capped_speed
+
     def run_extraction(
         self,
         keep_going: bool = False,
@@ -235,27 +323,15 @@ class RippingEngine:
                         except OSError:
                             pass
 
+                raw_attempted_this_iter = False
                 if raw_rescue:
-                    self.ui.on_log(
-                        LogLevel.HEADER,
-                        f"Starting fast sequential sector rescue on {self.device_path}...",
+                    raw_attempted_this_iter = True
+                    raw_res, capped_speed = self._run_raw_sector_recovery(
+                        stalled_devices=stalled_devices,
+                        preserve_whipper_log=False,
+                        effective_offset=effective_offset,
                     )
-                    self.stage_dir.mkdir(parents=True, exist_ok=True)
-                    for item in self.stage_dir.iterdir():
-                        if item.is_dir():
-                            shutil.rmtree(item, ignore_errors=True)
-                        else:
-                            item.unlink(missing_ok=True)
-                    unmount_cdda_device(self.device_path)
-                    raw_extractor = RawSectorExtractor(
-                        device_path=self.device_path,
-                        speed=self.speed,
-                        output_callback=self.ui.on_whipper_output,
-                    )
-                    raw_res = raw_extractor.run_raw_extraction(
-                        stage_dir=self.stage_dir,
-                        cancel_event=self.cancel_event,
-                    )
+                    runner.speed = capped_speed
                     if raw_res.cancelled or (self.cancel_event and self.cancel_event.is_set()):
                         runner.cleanup_wrapper()
                         release_drive_locks(self.device_path)
@@ -270,17 +346,6 @@ class RippingEngine:
                         raw_fallback_used = True
                         failed = False
                         break
-                    self.ui.on_log(
-                        LogLevel.ERROR,
-                        raw_res.error_message or "Emergency raw sector fallback failed.",
-                    )
-                    if raw_res.stalled:
-                        stalled_devices.add(self.device_path)
-                        store_whipper_defeats_cache(self.device_path, False)
-                        release_drive_locks(self.device_path)
-                        reset_optical_drive(self.device_path)
-                        time.sleep(1.5)
-                    from whipit.ripping.whipper import WhipperResult
                     rip_res = WhipperResult(
                         returncode=1,
                         stdout="",
@@ -381,7 +446,7 @@ class RippingEngine:
                         continue
                     unknown_declined = True
 
-                if rip_res.stalled:
+                if rip_res.stalled and not raw_attempted_this_iter:
                     self.ui.on_log(
                         LogLevel.WARN,
                         "Optical drive firmware deadlocked; disabling cache defeat and resetting drive bus...",
@@ -419,26 +484,18 @@ class RippingEngine:
                 else:
                     last_stalled_track = None
 
-                if self.cancel_event and self.cancel_event.is_set():
-                    runner.cleanup_wrapper()
-                    release_drive_locks(self.device_path)
-                    return ExtractionResult(False, False, self.device_path, effective_offset, self.speed, cancelled=True)
+                extraction_finished = False
+                while True:
+                    if self.cancel_event and self.cancel_event.is_set():
+                        runner.cleanup_wrapper()
+                        release_drive_locks(self.device_path)
+                        return ExtractionResult(False, False, self.device_path, effective_offset, self.speed, cancelled=True)
 
-                has_partial_tracks = bool(self.stage_dir.exists() and any(self.stage_dir.rglob("*.flac")))
-                drives_with_hw = get_drives_with_hardware_ids()
-                err_reason = getattr(rip_res, "error_reason", None)
-                is_stall = bool(getattr(rip_res, "stalled", False))
-                stalled_tr_arg = last_stalled_track if is_stall else None
-                try:
-                    err_choice = self.ui.prompt_extraction_error(
-                        self.device_path,
-                        drives_with_hw,
-                        error_reason=err_reason,
-                        has_partial_tracks=has_partial_tracks,
-                        is_hardware_stall=is_stall,
-                        stalled_track=stalled_tr_arg,
-                    )
-                except TypeError:
+                    has_partial_tracks = bool(self.stage_dir.exists() and any(self.stage_dir.rglob("*.flac")))
+                    drives_with_hw = get_drives_with_hardware_ids()
+                    err_reason = getattr(rip_res, "error_reason", None)
+                    is_stall = bool(getattr(rip_res, "stalled", False))
+                    stalled_tr_arg = last_stalled_track if is_stall else None
                     try:
                         err_choice = self.ui.prompt_extraction_error(
                             self.device_path,
@@ -446,6 +503,7 @@ class RippingEngine:
                             error_reason=err_reason,
                             has_partial_tracks=has_partial_tracks,
                             is_hardware_stall=is_stall,
+                            stalled_track=stalled_tr_arg,
                         )
                     except TypeError:
                         try:
@@ -454,185 +512,179 @@ class RippingEngine:
                                 drives_with_hw,
                                 error_reason=err_reason,
                                 has_partial_tracks=has_partial_tracks,
+                                is_hardware_stall=is_stall,
                             )
                         except TypeError:
-                            err_choice = self.ui.prompt_extraction_error(self.device_path, drives_with_hw)
-                if not err_choice or not getattr(err_choice, "action", None):
-                    err_choice = ExtractionErrorChoice(ExtractionErrorAction.ABORT)
-                logger.debug(
-                    "[RippingEngine] Recovery action chosen on %s: action=%s selected_device=%s stalled=%s stalled_track=%s",
-                    self.device_path,
-                    err_choice.action.value,
-                    err_choice.selected_device,
-                    is_stall,
-                    stalled_tr_arg,
-                )
-
-                if err_choice.action == ExtractionErrorAction.RETRY_SLOW_4X:
-                    last_stalled_track = None
-                    self.ui.on_log(LogLevel.HEADER, "Retrying album extraction at slow speed (4x)...")
-                    self.speed = 4
-                    runner.speed = 4
-                    release_drive_locks(self.device_path)
-                    unlock_drive(self.device_path)
-                    close_tray(self.device_path)
-                    time.sleep(0.5)
-                elif err_choice.action == ExtractionErrorAction.RETRY_MODERATE_8X:
-                    last_stalled_track = None
-                    self.ui.on_log(LogLevel.HEADER, "Retrying album extraction at moderate speed (8x)...")
-                    self.speed = 8
-                    runner.speed = 8
-                    release_drive_locks(self.device_path)
-                    unlock_drive(self.device_path)
-                    close_tray(self.device_path)
-                    time.sleep(0.5)
-                elif err_choice.action == ExtractionErrorAction.EJECT_AND_RETRY:
-                    last_stalled_track = None
-                    toc_attempts = 0
-                    cdr_declined = False
-                    eject_drive(self.device_path)
-                    if not self.ui.wait_for_user_reload(
+                            try:
+                                err_choice = self.ui.prompt_extraction_error(
+                                    self.device_path,
+                                    drives_with_hw,
+                                    error_reason=err_reason,
+                                    has_partial_tracks=has_partial_tracks,
+                                )
+                            except TypeError:
+                                err_choice = self.ui.prompt_extraction_error(self.device_path, drives_with_hw)
+                    if not err_choice or not getattr(err_choice, "action", None):
+                        err_choice = ExtractionErrorChoice(ExtractionErrorAction.ABORT)
+                    logger.debug(
+                        "[RippingEngine] Recovery action chosen on %s: action=%s selected_device=%s stalled=%s stalled_track=%s",
                         self.device_path,
-                        f"\nClean disc, reload tray for {self.device_path}, and press [Enter] / Continue...",
-                    ):
-                        runner.cleanup_wrapper()
+                        err_choice.action.value,
+                        err_choice.selected_device,
+                        is_stall,
+                        stalled_tr_arg,
+                    )
+
+                    if err_choice.action == ExtractionErrorAction.RETRY_SLOW_4X:
+                        last_stalled_track = None
+                        self.ui.on_log(LogLevel.HEADER, "Retrying album extraction at slow speed (4x)...")
+                        self.speed = 4
+                        runner.speed = 4
                         release_drive_locks(self.device_path)
-                        return ExtractionResult(False, False, self.device_path, effective_offset, self.speed, cancelled=True)
-                    close_tray(self.device_path)
-                    wait_for_disc_ready(self.device_path, timeout=15.0, ui=self.ui)
-                    release_drive_locks(self.device_path)
-                    unmount_cdda_device(self.device_path)
-                    time.sleep(1.5)
-                elif err_choice.action == ExtractionErrorAction.SWITCH_DRIVE:
-                    target_dev = err_choice.selected_device
-                    if not target_dev or target_dev == self.device_path:
-                        self.ui.on_log(
-                            LogLevel.WARN,
-                            f"Cannot switch to the same optical drive ({self.device_path}); aborting switch.",
+                        unlock_drive(self.device_path)
+                        close_tray(self.device_path)
+                        time.sleep(0.5)
+                        break
+                    elif err_choice.action == ExtractionErrorAction.RETRY_MODERATE_8X:
+                        last_stalled_track = None
+                        self.ui.on_log(LogLevel.HEADER, "Retrying album extraction at moderate speed (8x)...")
+                        self.speed = 8
+                        runner.speed = 8
+                        release_drive_locks(self.device_path)
+                        unlock_drive(self.device_path)
+                        close_tray(self.device_path)
+                        time.sleep(0.5)
+                        break
+                    elif err_choice.action == ExtractionErrorAction.EJECT_AND_RETRY:
+                        last_stalled_track = None
+                        toc_attempts = 0
+                        cdr_declined = False
+                        eject_drive(self.device_path)
+                        if not self.ui.wait_for_user_reload(
+                            self.device_path,
+                            f"\nClean disc, reload tray for {self.device_path}, and press [Enter] / Continue...",
+                        ):
+                            runner.cleanup_wrapper()
+                            release_drive_locks(self.device_path)
+                            return ExtractionResult(False, False, self.device_path, effective_offset, self.speed, cancelled=True)
+                        close_tray(self.device_path)
+                        wait_for_disc_ready(self.device_path, timeout=15.0, ui=self.ui)
+                        release_drive_locks(self.device_path)
+                        unmount_cdda_device(self.device_path)
+                        time.sleep(1.5)
+                        break
+                    elif err_choice.action == ExtractionErrorAction.SWITCH_DRIVE:
+                        target_dev = err_choice.selected_device
+                        if not target_dev or target_dev == self.device_path:
+                            self.ui.on_log(
+                                LogLevel.WARN,
+                                f"Cannot switch to the same optical drive ({self.device_path}); aborting switch.",
+                            )
+                            runner.cleanup_wrapper()
+                            release_drive_locks(self.device_path)
+                            return ExtractionResult(False, False, self.device_path, effective_offset, self.speed)
+
+                        old_device = self.device_path
+                        self.device_path = target_dev
+                        runner.target_device = self.device_path
+                        self.speed = initial_speed
+                        runner.speed = initial_speed
+                        effective_offset = get_stored_drive_offset(self.device_path)
+                        toc_attempts = 0
+                        offset_attempts = 0
+                        skip_tracks.clear()
+                        last_stalled_track = None
+                        cdr_enabled = False
+                        cdr_declined = False
+                        unknown_declined = False
+                        keep_going = False
+                        initial_keep_going = False
+                        failed = False
+                        if self.stage_dir.exists():
+                            for item in self.stage_dir.iterdir():
+                                if item.name == "whipper_exec.log":
+                                    continue
+                                if item.is_dir():
+                                    shutil.rmtree(item, ignore_errors=True)
+                                else:
+                                    item.unlink(missing_ok=True)
+                        self.ui.on_active_device_changed(old_device, self.device_path)
+                        self.ui.on_log(LogLevel.HEADER, f"Switching optical drive from {old_device} to {self.device_path}...")
+
+                        eject_drive(old_device)
+                        eject_drive(self.device_path)
+                        if not self.ui.wait_for_user_reload(
+                            self.device_path,
+                            f"\nInsert CD into {self.device_path} and press [Enter] / Continue...",
+                        ):
+                            runner.cleanup_wrapper()
+                            release_drive_locks(self.device_path)
+                            return ExtractionResult(False, False, self.device_path, effective_offset, self.speed, cancelled=True)
+                        close_tray(self.device_path)
+                        ready = wait_for_disc_ready(self.device_path, timeout=15.0, ui=self.ui)
+                        if not ready:
+                            self.ui.on_log(
+                                LogLevel.WARN,
+                                f"Optical drive {self.device_path} is not ready yet; verifying disc...",
+                            )
+                        release_drive_locks(self.device_path)
+                        unmount_cdda_device(self.device_path)
+                        repair_whipper_conf(self.device_path)
+                        time.sleep(1.5)
+                        break
+                    elif err_choice.action == ExtractionErrorAction.KEEP_GOING:
+                        if last_stalled_track is not None:
+                            skip_tracks.add(last_stalled_track)
+                            self.ui.on_log(
+                                LogLevel.WARN,
+                                f"Skipping stalled Track {last_stalled_track} and rescuing remaining tracks...",
+                            )
+                            last_stalled_track = None
+                        elif rip_res.stalled:
+                            self.ui.on_log(
+                                LogLevel.WARN,
+                                "Drive stalled before track extraction began; retrying with error-skipping enabled...",
+                            )
+                        else:
+                            self.ui.on_log(LogLevel.INFO, "Skipping unreadable sectors to rescue remaining tracks...")
+                        keep_going = True
+                        break
+                    elif err_choice.action == ExtractionErrorAction.RAW_SECTOR_FALLBACK:
+                        raw_res, capped_speed = self._run_raw_sector_recovery(
+                            stalled_devices=stalled_devices,
+                            preserve_whipper_log=True,
+                            effective_offset=effective_offset,
                         )
+                        runner.speed = capped_speed
+                        if raw_res.cancelled or (self.cancel_event and self.cancel_event.is_set()):
+                            runner.cleanup_wrapper()
+                            release_drive_locks(self.device_path)
+                            return ExtractionResult(
+                                False, False, self.device_path, effective_offset, self.speed, cancelled=True
+                            )
+                        if raw_res.success:
+                            self.ui.on_log(
+                                LogLevel.WARN,
+                                "Raw sector recovery completed (unverified; tracks tagged with WARNING).",
+                            )
+                            raw_fallback_used = True
+                            failed = False
+                            extraction_finished = True
+                            break
+                        last_stalled_track = None
+                        rip_res.stalled = raw_res.stalled
+                        rip_res.error_reason = raw_res.error_message or "Emergency raw sector recovery failed."
+                        continue
+                    elif err_choice.action == ExtractionErrorAction.ACCEPT_PARTIAL:
+                        failed = True
+                        extraction_finished = True
+                        break
+                    else:
                         runner.cleanup_wrapper()
                         release_drive_locks(self.device_path)
                         return ExtractionResult(False, False, self.device_path, effective_offset, self.speed)
-
-                    old_device = self.device_path
-                    self.device_path = target_dev
-                    runner.target_device = self.device_path
-                    self.speed = initial_speed
-                    runner.speed = initial_speed
-                    effective_offset = get_stored_drive_offset(self.device_path)
-                    toc_attempts = 0
-                    offset_attempts = 0
-                    skip_tracks.clear()
-                    last_stalled_track = None
-                    cdr_enabled = False
-                    cdr_declined = False
-                    unknown_declined = False
-                    keep_going = False
-                    initial_keep_going = False
-                    failed = False
-                    if self.stage_dir.exists():
-                        for item in self.stage_dir.iterdir():
-                            if item.name == "whipper_exec.log":
-                                continue
-                            if item.is_dir():
-                                shutil.rmtree(item, ignore_errors=True)
-                            else:
-                                item.unlink(missing_ok=True)
-                    self.ui.on_active_device_changed(old_device, self.device_path)
-                    self.ui.on_log(LogLevel.HEADER, f"Switching optical drive from {old_device} to {self.device_path}...")
-
-                    eject_drive(old_device)
-                    eject_drive(self.device_path)
-                    if not self.ui.wait_for_user_reload(
-                        self.device_path,
-                        f"\nInsert CD into {self.device_path} and press [Enter] / Continue...",
-                    ):
-                        runner.cleanup_wrapper()
-                        release_drive_locks(self.device_path)
-                        return ExtractionResult(False, False, self.device_path, effective_offset, self.speed, cancelled=True)
-                    close_tray(self.device_path)
-                    ready = wait_for_disc_ready(self.device_path, timeout=15.0, ui=self.ui)
-                    if not ready:
-                        self.ui.on_log(
-                            LogLevel.WARN,
-                            f"Optical drive {self.device_path} is not ready yet; verifying disc...",
-                        )
-                    release_drive_locks(self.device_path)
-                    unmount_cdda_device(self.device_path)
-                    repair_whipper_conf(self.device_path)
-                    time.sleep(1.5)
-                elif err_choice.action == ExtractionErrorAction.KEEP_GOING:
-                    if last_stalled_track is not None:
-                        skip_tracks.add(last_stalled_track)
-                        self.ui.on_log(
-                            LogLevel.WARN,
-                            f"Skipping stalled Track {last_stalled_track} and rescuing remaining tracks...",
-                        )
-                        last_stalled_track = None
-                    elif rip_res.stalled:
-                        self.ui.on_log(
-                            LogLevel.WARN,
-                            "Drive stalled before track extraction began; retrying with error-skipping enabled...",
-                        )
-                    else:
-                        self.ui.on_log(LogLevel.INFO, "Skipping unreadable sectors to rescue remaining tracks...")
-                    keep_going = True
-                elif err_choice.action == ExtractionErrorAction.RAW_SECTOR_FALLBACK:
-                    self.ui.on_log(
-                        LogLevel.HEADER,
-                        f"Starting fast sequential sector rescue on {self.device_path}...",
-                    )
-                    if self.stage_dir.exists():
-                        for item in self.stage_dir.iterdir():
-                            if item.name == "whipper_exec.log":
-                                continue
-                            if item.is_dir():
-                                shutil.rmtree(item, ignore_errors=True)
-                            else:
-                                item.unlink(missing_ok=True)
-                    unmount_cdda_device(self.device_path)
-                    raw_extractor = RawSectorExtractor(
-                        device_path=self.device_path,
-                        speed=self.speed,
-                        output_callback=self.ui.on_whipper_output,
-                    )
-                    raw_res = raw_extractor.run_raw_extraction(
-                        stage_dir=self.stage_dir,
-                        cancel_event=self.cancel_event,
-                    )
-                    if raw_res.cancelled or (self.cancel_event and self.cancel_event.is_set()):
-                        runner.cleanup_wrapper()
-                        release_drive_locks(self.device_path)
-                        return ExtractionResult(
-                            False, False, self.device_path, effective_offset, self.speed, cancelled=True
-                        )
-                    if raw_res.success:
-                        self.ui.on_log(
-                            LogLevel.WARN,
-                            "Raw sector recovery completed (unverified; tracks tagged with WARNING).",
-                        )
-                        raw_fallback_used = True
-                        failed = False
-                        break
-                    self.ui.on_log(
-                        LogLevel.ERROR,
-                        raw_res.error_message or "Emergency raw sector fallback failed.",
-                    )
-                    if raw_res.stalled:
-                        stalled_devices.add(self.device_path)
-                        store_whipper_defeats_cache(self.device_path, False)
-                        release_drive_locks(self.device_path)
-                        reset_optical_drive(self.device_path)
-                        time.sleep(1.5)
-                    rip_res.stalled = raw_res.stalled
-                    rip_res.error_reason = raw_res.error_message
-                elif err_choice.action == ExtractionErrorAction.ACCEPT_PARTIAL:
-                    failed = True
+                if extraction_finished:
                     break
-                else:
-                    runner.cleanup_wrapper()
-                    release_drive_locks(self.device_path)
-                    return ExtractionResult(False, False, self.device_path, effective_offset, self.speed)
         except KeyboardInterrupt:
             runner.cleanup_wrapper()
             release_drive_locks(self.device_path)

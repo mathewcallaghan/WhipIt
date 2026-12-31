@@ -207,6 +207,7 @@ def query_ctdb_metadata(
     url = f"{CTDB_LOOKUP_URL}?version=3&ctdb=1&metadata=none&fuzzy=1&toc={urllib.parse.quote(toc_str, safe=':-')}"
     eff_timeout = min(max(1.0, float(timeout)), 10.0)
 
+    logger.info("[CTDB] Querying CUETools Database for TOCID '%s'...", tocid)
     last_err: Optional[Exception] = None
     for attempt in range(3):
         if cancel_event and cancel_event.is_set():
@@ -218,12 +219,27 @@ def query_ctdb_metadata(
                 max_bytes=CTDB_MAX_XML_BYTES,
                 timeout=eff_timeout,
             )
-            return parse_ctdb_lookup_xml(raw, fallback_tocid=tocid)
+            entries = parse_ctdb_lookup_xml(raw, fallback_tocid=tocid)
+            high_conf = sum(1 for e in entries if e.confidence >= 2)
+            logger.info(
+                "[CTDB] Lookup for TOCID '%s': found %d entry/entries (high_confidence=%d).",
+                tocid,
+                len(entries),
+                high_conf,
+            )
+            return entries
         except urllib.error.HTTPError as err:
             if err.code == 404:
+                logger.info("[CTDB] Lookup for TOCID '%s': no entries found (HTTP 404).", tocid)
                 return []
             if err.code in (429, 502, 503, 504) and attempt < 2:
                 last_err = err
+                logger.debug(
+                    "[CTDB] Lookup attempt %d/3 for TOCID '%s' failed with HTTP %d; retrying.",
+                    attempt + 1,
+                    tocid,
+                    err.code,
+                )
                 if cancel_event and cancel_event.wait(0.8 * (attempt + 1)):
                     return []
                 continue
@@ -231,6 +247,12 @@ def query_ctdb_metadata(
         except NetworkTransientError as err:
             last_err = err
             if attempt < 2:
+                logger.debug(
+                    "[CTDB] Lookup attempt %d/3 for TOCID '%s' failed (%s); retrying.",
+                    attempt + 1,
+                    tocid,
+                    err,
+                )
                 if cancel_event and cancel_event.wait(0.8 * (attempt + 1)):
                     return []
                 continue
@@ -348,6 +370,12 @@ def download_parity_payload(
         try:
             cached_bytes = target.read_bytes()
             if _validate_parity_bytes(cached_bytes, expected_npar, expected_syndrome, expected_stride):
+                logger.debug(
+                    "[CTDB] Parity cache hit (tocid=%s, crc32=%08X, bytes=%d).",
+                    tocid,
+                    entry_crc32,
+                    len(cached_bytes),
+                )
                 return target
         except OSError:
             pass
@@ -402,6 +430,13 @@ def download_parity_payload(
         except OSError:
             pass
         raise
+    logger.debug(
+        "[CTDB] Parity downloaded and cached (tocid=%s, crc32=%08X, npar=%d, bytes=%d).",
+        tocid,
+        entry_crc32,
+        expected_npar,
+        len(data),
+    )
     return target
 
 

@@ -183,7 +183,7 @@ def test_identification_state_disables_start_button_and_shows_progress(monkeypat
     assert "Identifying" in panel.start_btn.text()
     assert panel.start_btn.isEnabled() is False
     assert panel.is_ready_to_rip is False
-    assert panel.rip_progress_bar.format() == "Reading Table of Contents & querying MusicBrainz..."
+    assert panel.rip_progress_bar.format() == "Reading Table of Contents & querying metadata providers..."
 
     panel.session.is_disc_loaded = True
     mock_res = DiscInspectionResult(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
 from pathlib import Path
@@ -402,3 +403,90 @@ def test_raw_recovery_toc_and_embedded_htoa_supported_by_ctdb(
     assert res.toc is not None
     assert res.toc.track_offsets == [150, 450]
     assert res.toc.leadout_offset == 750
+
+
+def test_ctdb_service_structured_audit_logging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from whipit.repair.ctdb import CTDBRepairOutcome
+
+    toc = DiscTOCInfo(first_track=1, last_audio_track=2, track_offsets=[150, 15150], leadout_offset=30150)
+    raw_dir = tmp_path / "raw"
+    stage_dir = tmp_path / "stage"
+    raw_dir.mkdir()
+    stage_dir.mkdir()
+    t1 = stage_dir / "01.flac"
+    t2 = stage_dir / "02.flac"
+    for fp in (raw_dir / "01.flac", raw_dir / "02.flac", t1, t2):
+        fp.write_bytes(b"fLaC")
+
+    entries = [
+        CTDBEntry(entry_id="hi", crc32=0xA509110C, confidence=7, npar=8, stride=CTDB_STRIDE_SAMPLES),
+        CTDBEntry(entry_id="lo", crc32=0xDEADBEEF, confidence=1, npar=8, stride=CTDB_STRIDE_SAMPLES),
+    ]
+    monkeypatch.setattr("whipit.services.ctdb_service.query_ctdb_metadata", lambda *a, **kw: entries)
+    monkeypatch.setattr("whipit.services.ctdb_service.read_flac_tag", lambda *a, **kw: None)
+    monkeypatch.setattr("whipit.services.ctdb_service.write_flac_tags", lambda *a, **kw: True)
+    monkeypatch.setattr("whipit.services.ctdb_service.verify_flac_integrity", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        "whipit.services.ctdb_service.repair_staged_flacs",
+        lambda *a, **kw: CTDBRepairOutcome(
+            success=True,
+            verified=True,
+            repaired=False,
+            matched_offset=0,
+            confidence=7,
+            matched_crc32=0xA509110C,
+        ),
+    )
+
+    svc = CTDBService()
+    with caplog.at_level(logging.INFO):
+        res_ok = svc.attempt_repair(
+            stage_flac=stage_dir,
+            raw_source_dir=raw_dir,
+            toc=toc,
+            accuraterip_summary="Not present in database",
+        )
+    assert res_ok.verified is True
+    assert res_ok.repaired is False
+    assert "Found 2 entry/entries (high_confidence=1)" in caplog.text
+    assert "Verification Result: BIT-PERFECT" in caplog.text
+    assert "DB match CRC32=A509110C" in caplog.text
+    assert "repaired=False" in caplog.text
+    assert "sectors_fixed=0" in caplog.text
+
+    monkeypatch.setattr(
+        "whipit.services.ctdb_service.repair_staged_flacs",
+        lambda *a, **kw: CTDBRepairOutcome(
+            success=True,
+            verified=True,
+            repaired=True,
+            matched_offset=6,
+            sectors_fixed=14,
+            samples_fixed=42,
+            repaired_tracks=[2],
+            modified_files=[t2],
+            confidence=9,
+            matched_crc32=0xA509110C,
+            post_repair_crc32=0xA509110C,
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        res_rep = svc.attempt_repair(
+            stage_flac=stage_dir,
+            raw_source_dir=raw_dir,
+            toc=toc,
+            accuraterip_summary="1/2 had mismatches",
+            mismatched_tracks=[2],
+        )
+    assert res_rep.verified is True
+    assert res_rep.repaired is True
+    assert "Sector Repair Required" in caplog.text
+    assert "repaired=True" in caplog.text
+    assert "sectors_fixed=14" in caplog.text
+    assert "post_repair_crc32=A509110C" in caplog.text
+    assert "confidence=9" in caplog.text

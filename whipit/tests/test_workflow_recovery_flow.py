@@ -1194,6 +1194,8 @@ def test_engine_raw_sector_fallback_recovers_after_stall(tmp_path, monkeypatch):
     monkeypatch.setattr("whipit.ripping.engine.drive_has_disc", lambda *a, **kw: True)
     monkeypatch.setattr("whipit.ripping.engine.unmount_cdda_device", lambda *a, **kw: None)
     monkeypatch.setattr("whipit.ripping.engine.reset_optical_drive", lambda dev: True)
+    monkeypatch.setattr("whipit.ripping.engine.disable_usb_autosuspend", lambda dev: None)
+    monkeypatch.setattr("whipit.ripping.engine.wait_for_disc_ready", lambda dev, **kw: True)
     monkeypatch.setattr("whipit.ripping.engine.store_whipper_defeats_cache", lambda *a, **kw: None)
     monkeypatch.setattr("whipit.ripping.engine.repair_whipper_conf", lambda dev: None)
     monkeypatch.setattr("time.sleep", lambda s: None)

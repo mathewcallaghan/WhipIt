@@ -42,6 +42,7 @@ REQUIRED_TOOLS = [
 
 OPTIONAL_TOOLS = [
     "notify-send",
+    "fpcalc",
 ]
 
 UNMANAGED_PACKAGES: Dict[str, Dict[str, str]] = {
@@ -76,6 +77,7 @@ def detect_package_manager() -> Optional[Dict[str, object]]:
                     "udisksctl": "udisks2",
                     "gio": "libglib2.0-bin",
                     "notify-send": "libnotify-bin",
+                    "fpcalc": "libchromaprint-tools",
                 },
                 "dnf": {
                     "cd-paranoia": "libcdio-paranoia",
@@ -86,6 +88,7 @@ def detect_package_manager() -> Optional[Dict[str, object]]:
                     "udisksctl": "udisks2",
                     "gio": "glib2",
                     "notify-send": "libnotify",
+                    "fpcalc": "chromaprint-tools",
                 },
                 "pacman": {
                     "cd-paranoia": "libcdio-paranoia",
@@ -95,6 +98,7 @@ def detect_package_manager() -> Optional[Dict[str, object]]:
                     "udisksctl": "udisks2",
                     "gio": "glib2",
                     "notify-send": "libnotify",
+                    "fpcalc": "chromaprint",
                 },
                 "zypper": {
                     "cd-paranoia": "libcdio-paranoia",
@@ -105,6 +109,7 @@ def detect_package_manager() -> Optional[Dict[str, object]]:
                     "udisksctl": "udisks2",
                     "gio": "glib2-tools",
                     "notify-send": "libnotify-tools",
+                    "fpcalc": "chromaprint-tools",
                 },
             }
             return {"manager": mgr, "template": cmd_template, "pkg_map": pkg_map.get(mgr, {})}
@@ -144,7 +149,7 @@ def check_or_install_dependencies(
             ui.on_log(
                 LogLevel.INFO,
                 f"Optional tool(s) not installed: {', '.join(missing_optional)} "
-                f"(desktop notifications may be limited).",
+                "(some optional features may be limited).",
             )
         return True
 

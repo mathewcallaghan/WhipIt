@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QFont, QTextCursor
+from PyQt6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -42,7 +42,13 @@ from PyQt6.QtWidgets import (
 )
 
 from whipit import __version__
-from whipit.config import UserPreferences, get_log_dir, load_preferences, save_preferences
+from whipit.config import (
+    DEFAULT_METADATA_PROVIDERS,
+    UserPreferences,
+    get_log_dir,
+    load_preferences,
+    save_preferences,
+)
 from whipit.launcher import get_about_logo_path
 from whipit.models import JobManifest, TrackInfo
 from whipit.ripping.pre_emphasis import format_pre_emphasis_tracks
@@ -56,6 +62,12 @@ from whipit.ui.base import (
     ExtractionErrorChoice,
 )
 from whipit.ui.gui.styles import (
+    COLOR_ACCENT_AMBER,
+    COLOR_ACCENT_CYAN,
+    COLOR_ACCENT_GREEN,
+    COLOR_ACCENT_RED,
+    COLOR_TEXT_MUTED,
+    COLOR_TEXT_PRIMARY,
     LED_PILL_GREEN,
     LED_PILL_UNCATALOGED,
     STYLE_CONFLICT_WARNING,
@@ -1604,6 +1616,63 @@ class PreferencesDialog(QDialog):
 
         layout.addWidget(hw_group)
 
+        meta_group = QGroupBox("Metadata Providers & Lookup Enrichment")
+        meta_layout = QVBoxLayout(meta_group)
+        meta_layout.setSpacing(8)
+
+        prov_row = QHBoxLayout()
+        prov_row.addWidget(QLabel("Lookup Priority Order:"))
+        self.provider_order_combo = QComboBox()
+        presets: List[Tuple[str, List[str]]] = [
+            ("MusicBrainz → Discogs → CD-TEXT (Default)", list(DEFAULT_METADATA_PROVIDERS)),
+            ("MusicBrainz → CD-TEXT (No Discogs Search)", ["musicbrainz", "cdtext"]),
+            ("Discogs → MusicBrainz → CD-TEXT", ["discogs", "musicbrainz", "cdtext"]),
+            ("CD-TEXT Only (Offline)", ["cdtext"]),
+        ]
+        for lbl_txt, p_list in presets:
+            self.provider_order_combo.addItem(lbl_txt, p_list)
+        cur_order = list(getattr(self.prefs, "metadata_providers", DEFAULT_METADATA_PROVIDERS))
+        order_idx = next(
+            (i for i in range(self.provider_order_combo.count()) if self.provider_order_combo.itemData(i) == cur_order),
+            -1,
+        )
+        if order_idx < 0:
+            self.provider_order_combo.addItem(f"Custom ({' → '.join(cur_order)})", cur_order)
+            order_idx = self.provider_order_combo.count() - 1
+        self.provider_order_combo.setCurrentIndex(order_idx)
+        prov_row.addWidget(self.provider_order_combo, stretch=1)
+        meta_layout.addLayout(prov_row)
+
+        self.discogs_enrich_chk = QCheckBox(
+            "Enrich matched albums with Discogs label, catalog, and fallback cover art"
+        )
+        self.discogs_enrich_chk.setChecked(bool(getattr(self.prefs, "enable_discogs_enrichment", True)))
+        meta_layout.addWidget(self.discogs_enrich_chk)
+
+        self.acoustid_chk = QCheckBox(
+            "Identify uncatalogued discs via AcoustID audio fingerprinting"
+        )
+        self.acoustid_chk.setChecked(bool(getattr(self.prefs, "enable_acoustid_fallback", True)))
+        meta_layout.addWidget(self.acoustid_chk)
+
+        dg_tok_row = QHBoxLayout()
+        dg_tok_row.addWidget(QLabel("Discogs Access Token:"))
+        self.discogs_token_edit = QLineEdit(getattr(self.prefs, "discogs_token", None) or "")
+        self.discogs_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.discogs_token_edit.setPlaceholderText("Optional personal token (required for Discogs search)")
+        dg_tok_row.addWidget(self.discogs_token_edit, stretch=1)
+        meta_layout.addLayout(dg_tok_row)
+
+        aid_row = QHBoxLayout()
+        aid_row.addWidget(QLabel("AcoustID API Key:"))
+        self.acoustid_key_edit = QLineEdit(getattr(self.prefs, "acoustid_api_key", None) or "")
+        self.acoustid_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.acoustid_key_edit.setPlaceholderText("Optional application key for audio fingerprint lookup")
+        aid_row.addWidget(self.acoustid_key_edit, stretch=1)
+        meta_layout.addLayout(aid_row)
+
+        layout.addWidget(meta_group)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
         if save_btn is not None:
@@ -1663,6 +1732,11 @@ class PreferencesDialog(QDialog):
                 auto_eject=self.eject_chk.isChecked(),
                 debug_mode=self.debug_chk.isChecked(),
                 enable_ctdb_repair=self.ctdb_chk.isChecked(),
+                metadata_providers=list(self.provider_order_combo.currentData() or DEFAULT_METADATA_PROVIDERS),
+                enable_discogs_enrichment=self.discogs_enrich_chk.isChecked(),
+                enable_acoustid_fallback=self.acoustid_chk.isChecked(),
+                discogs_token=self.discogs_token_edit.text().strip() or None,
+                acoustid_api_key=self.acoustid_key_edit.text().strip() or None,
             )
         except Exception as exc:
             QMessageBox.warning(self, "Validation Error", f"Invalid preference values: {exc}")
@@ -1848,6 +1922,7 @@ class DiagnosticDialog(QDialog):
             "background-color: #101014; color: #D4D4DC; border: 1px solid #33333C; "
             "border-radius: 6px; padding: 10px;"
         )
+        self._debug_highlighter = DebugLogHighlighter(self.debug_text_box.document())
         debug_layout.addWidget(self.debug_text_box, stretch=1)
 
         debug_btn_row = QHBoxLayout()
@@ -2041,6 +2116,79 @@ def show_diagnostic_dialog(parent: Optional[QWidget] = None, selected_device: Op
     dlg.exec()
 
 
+def _make_log_fmt(color: str, bold: bool = False) -> QTextCharFormat:
+    fmt = QTextCharFormat()
+    fmt.setForeground(QColor(color))
+    if bold:
+        fmt.setFontWeight(QFont.Weight.Bold)
+    return fmt
+
+
+class DebugLogHighlighter(QSyntaxHighlighter):
+    """Applies Activity Console / Knoppix Diagnostics syntax highlighting to structured debug logs."""
+
+    def __init__(self, document: Optional[QTextDocument] = None) -> None:
+        super().__init__(document)
+        fmt_ts = _make_log_fmt("#888899")
+        fmt_thread = _make_log_fmt(COLOR_TEXT_MUTED)
+        fmt_logger = _make_log_fmt("#7E8CA0")
+        fmt_debug = _make_log_fmt("#70B8CC", bold=True)
+        fmt_info = _make_log_fmt(COLOR_ACCENT_CYAN, bold=True)
+        fmt_ok = _make_log_fmt(COLOR_ACCENT_GREEN, bold=True)
+        fmt_warn = _make_log_fmt(COLOR_ACCENT_AMBER, bold=True)
+        fmt_err = _make_log_fmt(COLOR_ACCENT_RED, bold=True)
+        fmt_primary = _make_log_fmt(COLOR_TEXT_PRIMARY, bold=True)
+
+        self._rules: List[Tuple[re.Pattern[str], QTextCharFormat]] = [
+            (re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d{3})?"), fmt_ts),
+            (re.compile(r"^\[Showing tail [^\]]+\]$"), fmt_info),
+            (re.compile(r"\[DEBUG\]"), fmt_debug),
+            (re.compile(r"\[(?:INFO|HEADER)\]"), fmt_info),
+            (re.compile(r"\[(?:OK|PASS)\]"), fmt_ok),
+            (re.compile(r"\[(?:WARNING|WARN)\]"), fmt_warn),
+            (re.compile(r"\[(?:ERROR|CRITICAL|FAIL)\]"), fmt_err),
+            (re.compile(r"\[(?:MainThread|Thread-\d+|[^\]]*Worker[^\]]*)\]"), fmt_thread),
+            (re.compile(r"\[whipit(?:\.[A-Za-z0-9_]+)*\]"), fmt_logger),
+            (re.compile(r"(?:/dev/sr\d+|/dev/cdrom|\[(?:CTDB|MusicBrainz|Discogs|AcoustID)\])"), fmt_info),
+            (
+                re.compile(
+                    r"(?:✓|\b(?:verified|bit-perfect|successful(?:ly)?|committed|complete!?|passed)\b)",
+                    re.IGNORECASE,
+                ),
+                fmt_ok,
+            ),
+            (
+                re.compile(
+                    r"(?:⚠|\b(?:retr(?:y|ying)|stall(?:ed)?|timeout|timed out|unavailable|cancelled)\b)",
+                    re.IGNORECASE,
+                ),
+                fmt_warn,
+            ),
+            (
+                re.compile(
+                    r"(?:\b(?:traceback|exception|failed|error|errno|refusing)\b)",
+                    re.IGNORECASE,
+                ),
+                fmt_err,
+            ),
+            (re.compile(r"\b\d+(?:\.\d+)?x\b"), fmt_primary),
+        ]
+        self._err_line_re = re.compile(r"\[(?:ERROR|CRITICAL|FAIL)\]")
+        self._err_body_fmt = _make_log_fmt("#FF8A80")
+
+    def highlightBlock(self, text: str) -> None:
+        if self._err_line_re.search(text):
+            colon_idx = text.find("]: ")
+            if colon_idx != -1:
+                self.setFormat(colon_idx + 3, len(text) - (colon_idx + 3), self._err_body_fmt)
+
+        for pattern, fmt in self._rules:
+            for match in pattern.finditer(text):
+                start, end = match.span()
+                if end > start:
+                    self.setFormat(start, end - start, fmt)
+
+
 class DebugLogWindow(QMainWindow):
     """Standalone modeless window streaming live debug logs with auto-scroll and clipboard copy."""
 
@@ -2100,6 +2248,7 @@ class DebugLogWindow(QMainWindow):
             "background-color: #101014; color: #D4D4DC; border: 1px solid #33333C; "
             "border-radius: 4px; padding: 6px;"
         )
+        self._highlighter = DebugLogHighlighter(self.text_edit.document())
         layout.addWidget(self.text_edit, stretch=1)
         self.setCentralWidget(central)
 

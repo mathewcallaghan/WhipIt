@@ -32,6 +32,7 @@ class ActiveSession:
     genre: Optional[str] = None
     mb_release_overridden: bool = False
     auto_mb_release_overridden: bool = False
+    disc_number_source: Optional[str] = None
     source_provider: Optional[str] = None
     external_id: Optional[str] = None
     label: Optional[str] = None
@@ -92,7 +93,12 @@ class ActiveSession:
             self.cat_no = result.cat_no
             self.disc_number = result.disc_number
             self.total_discs = result.total_discs
-            self.source_provider = getattr(result, "source_provider", None)
+            prov = getattr(result, "source_provider", None)
+            if self.disc_number is not None and self.mbid and prov in (None, "musicbrainz"):
+                self.disc_number_source = "toc"
+            else:
+                self.disc_number_source = None
+            self.source_provider = prov
             self.external_id = getattr(result, "external_id", None)
             self.label = getattr(result, "label", None)
             self.matrix_info = getattr(result, "matrix_info", None)
@@ -114,6 +120,7 @@ class ActiveSession:
             self.mb_lookup_url = result.mb_lookup_url
             self.disc_number = result.disc_number
             self.total_discs = result.total_discs
+            self.disc_number_source = None
             self.year = None
             self.genre = None
             self.source_provider = None
@@ -126,9 +133,14 @@ class ActiveSession:
             self.tracks.clear()
             self.matching_releases.clear()
 
-    def select_release(self, release: ReleaseOption) -> None:
+    def select_release(
+        self,
+        release: ReleaseOption,
+        disc_number_source: Optional[str] = None,
+    ) -> None:
         self.mb_release_overridden = False
         self.auto_mb_release_overridden = False
+        self.disc_number_source = disc_number_source
         self.artist = release.artist
         self.title = release.title
         prov = getattr(release, "source_provider", "musicbrainz") or "musicbrainz"
@@ -199,6 +211,7 @@ class ActiveSession:
         self.mb_lookup_url = None
         self.mb_release_overridden = False
         self.auto_mb_release_overridden = False
+        self.disc_number_source = None
         self.source_provider = None
         self.external_id = None
         self.label = None

@@ -917,3 +917,637 @@ def test_edit_metadata_dialog_preserves_mbid_on_intradisc_number_change_and_stri
     dlg_uncat.artist_edit.setText("Real Artist")
     dlg_uncat.album_edit.setText("Real Album")
     assert dlg_uncat.clear_mb_release_id is True
+
+
+def test_sync_multi_disc_resolves_duplicate_disc_number_collisions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verifies that two panels defaulting to Disc 1 of 3 are auto-reassigned to Disc 1 and Disc 3."""
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.ui.gui.main_window import MainWindow
+
+    monkeypatch.setattr(MainWindow, "_trigger_drive_poll", lambda self: None)
+    monkeypatch.setattr(MainWindow, "_startup_checks", lambda self: None)
+    monkeypatch.setattr(
+        "whipit.ui.gui.main_window.get_drives_with_hardware_ids",
+        lambda: [("/dev/sr0", "DRIVE_A"), ("/dev/sr1", "DRIVE_B"), ("/dev/sr2", "DRIVE_C")],
+    )
+
+    _ = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        panel0 = win.drive_panels["/dev/sr0"]
+        panel1 = win.drive_panels["/dev/sr1"]
+        panel2 = win.drive_panels["/dev/sr2"]
+
+        for p in (panel0, panel1, panel2):
+            p.session.artist = "Daddy Cool"
+            p.session.title = "Totally Cool"
+            p.session.total_discs = 3
+            p.session.mbid = "bd6df540-a985-49a4-bde0-4a63e1c382a0"
+            p.session.is_disc_loaded = True
+
+        panel0.session.disc_number = 1
+        panel1.session.disc_number = 2
+        panel2.session.disc_number = 1
+
+        win._sync_multi_disc_release_overrides()
+
+        assert panel0.session.disc_number == 1
+        assert panel1.session.disc_number == 2
+        assert panel2.session.disc_number == 3
+        assert "Disc 3" in panel2.album_title_lbl.text()
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_sync_multi_disc_preserves_confirmed_toc_and_user_discs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Confirmed TOC/user discs are never reassigned; fallback duplicates move to the next free slot."""
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.ui.gui.main_window import MainWindow
+
+    monkeypatch.setattr(MainWindow, "_trigger_drive_poll", lambda self: None)
+    monkeypatch.setattr(MainWindow, "_startup_checks", lambda self: None)
+    monkeypatch.setattr(
+        "whipit.ui.gui.main_window.get_drives_with_hardware_ids",
+        lambda: [("/dev/sr0", "DRIVE_A"), ("/dev/sr1", "DRIVE_B"), ("/dev/sr2", "DRIVE_C")],
+    )
+
+    _ = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        p0 = win.drive_panels["/dev/sr0"]
+        p1 = win.drive_panels["/dev/sr1"]
+        p2 = win.drive_panels["/dev/sr2"]
+
+        for p in (p0, p1, p2):
+            p.session.artist = "Daddy Cool"
+            p.session.title = "Totally Cool"
+            p.session.total_discs = 3
+            p.session.mbid = "bd6df540-a985-49a4-bde0-4a63e1c382a0"
+            p.session.is_disc_loaded = True
+
+        # Fallback sits on sr0 while TOC-verified Disc 1 sits on sr1
+        p0.session.disc_number = 1
+        p0.session.disc_number_source = "fallback"
+        p1.session.disc_number = 1
+        p1.session.disc_number_source = "toc"
+        p2.session.disc_number = 2
+        p2.session.disc_number_source = "user"
+
+        win._sync_multi_disc_release_overrides()
+
+        assert p1.session.disc_number == 1
+        assert p2.session.disc_number == 2
+        assert p0.session.disc_number == 3
+
+        # Two TOC-verified Disc 1 panels remain untouched
+        p0.session.disc_number = 1
+        p0.session.disc_number_source = "toc"
+        win._sync_multi_disc_release_overrides()
+        assert p0.session.disc_number == 1
+        assert p1.session.disc_number == 1
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_sync_multi_disc_debounces_unchanged_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated _sync_multi_disc_release_overrides calls with unchanged state are skipped."""
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.ui.gui.main_window import MainWindow
+
+    monkeypatch.setattr(MainWindow, "_trigger_drive_poll", lambda self: None)
+    monkeypatch.setattr(MainWindow, "_startup_checks", lambda self: None)
+    monkeypatch.setattr(
+        "whipit.ui.gui.main_window.get_drives_with_hardware_ids",
+        lambda: [("/dev/sr0", "DRIVE_A"), ("/dev/sr1", "DRIVE_B")],
+    )
+
+    _ = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        p0 = win.drive_panels["/dev/sr0"]
+        p1 = win.drive_panels["/dev/sr1"]
+        for p, d_num in ((p0, 1), (p1, 2)):
+            p.session.artist = "Pink Floyd"
+            p.session.title = "The Wall"
+            p.session.disc_number = d_num
+            p.session.total_discs = 2
+            p.session.mbid = "11111111-1111-1111-1111-111111111111"
+            p.session.is_disc_loaded = True
+
+        group_calls = 0
+        orig_group = MainWindow._group_multi_disc_panels
+
+        def spy_group(ready_panels):
+            nonlocal group_calls
+            group_calls += 1
+            return orig_group(ready_panels)
+
+        monkeypatch.setattr(MainWindow, "_group_multi_disc_panels", staticmethod(spy_group))
+
+        win._sync_multi_disc_release_overrides()
+        assert group_calls == 1
+
+        # Calling again with identical state must short-circuit
+        win._sync_multi_disc_release_overrides()
+        assert group_calls == 1
+
+        # Mutating session state triggers another sync pass
+        p1.session.disc_number = 1
+        win._sync_multi_disc_release_overrides()
+        assert group_calls == 2
+        assert p1.session.disc_number == 2
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_context_aware_barcode_slotting_in_aggregator_and_drive_panel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Barcode fallback chooses the lowest unused disc number when sibling panels occupy Disc 1 and Disc 2."""
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.config import UserPreferences
+    from whipit.metadata.base import ProviderLookupResult
+    from whipit.models import ReleaseOption
+    from whipit.services.metadata_aggregator_service import (
+        AggregatedMetadataResult,
+        MetadataAggregatorService,
+    )
+    from whipit.ui.gui.main_window import MainWindow
+
+    mbid = "bd6df540-a985-49a4-bde0-4a63e1c382a0"
+    cand = ReleaseOption(
+        mbid=mbid,
+        artist="Daddy Cool",
+        title="Totally Cool",
+        barcode="9399747237727",
+        disc_number=1,
+        total_discs=3,
+        tracks=[TrackInfo(number=1, title="Disc 1 Track 1")],
+    )
+    monkeypatch.setattr(
+        "whipit.services.metadata_aggregator_service.MusicBrainzProvider.fetch_by_barcode",
+        lambda self, *a, **kw: ProviderLookupResult(provider_id="musicbrainz", releases=[cand], success=True),
+    )
+    monkeypatch.setattr("whipit.metadata.cache.read_cached_json", lambda *a, **kw: None)
+
+    agg_res = MetadataAggregatorService(prefs=UserPreferences(metadata_providers=["musicbrainz"])).resolve_by_barcode(
+        "9399747237727",
+        occupied_disc_numbers={1, 2},
+    )
+    assert len(agg_res.releases) == 1
+    assert agg_res.releases[0].disc_number == 3
+    assert agg_res.releases[0].tracks == []
+
+    # Single-disc release is never re-slotted
+    single = cand.model_copy(update={"disc_number": 1, "total_discs": 1})
+    monkeypatch.setattr(
+        "whipit.services.metadata_aggregator_service.MusicBrainzProvider.fetch_by_barcode",
+        lambda self, *a, **kw: ProviderLookupResult(provider_id="musicbrainz", releases=[single], success=True),
+    )
+    single_res = MetadataAggregatorService(prefs=UserPreferences(metadata_providers=["musicbrainz"])).resolve_by_barcode(
+        "9399747237727",
+        occupied_disc_numbers={1, 2},
+    )
+    assert single_res.releases[0].disc_number == 1
+
+    # DrivePanel integration
+    monkeypatch.setattr(MainWindow, "_trigger_drive_poll", lambda self: None)
+    monkeypatch.setattr(MainWindow, "_startup_checks", lambda self: None)
+    monkeypatch.setattr(
+        "whipit.ui.gui.main_window.get_drives_with_hardware_ids",
+        lambda: [("/dev/sr0", "DRIVE_A"), ("/dev/sr1", "DRIVE_B"), ("/dev/sr2", "DRIVE_C")],
+    )
+    _ = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        p0 = win.drive_panels["/dev/sr0"]
+        p1 = win.drive_panels["/dev/sr1"]
+        p2 = win.drive_panels["/dev/sr2"]
+
+        for p, d_num in ((p0, 1), (p1, 2)):
+            p.session.artist = "Daddy Cool"
+            p.session.title = "Totally Cool"
+            p.session.disc_number = d_num
+            p.session.total_discs = 3
+            p.session.mbid = mbid
+            p.session.disc_number_source = "toc"
+            p.session.is_disc_loaded = True
+
+        p2.session.is_disc_loaded = True
+        lookups: list[dict] = []
+        monkeypatch.setattr(p2, "_trigger_release_details_lookup", lambda m, **kw: lookups.append({"mbid": m, **kw}))
+        monkeypatch.setattr(p2, "_fetch_cover_art", lambda *a, **kw: None)
+
+        p2._on_barcode_lookup_finished(
+            "9399747237727",
+            AggregatedMetadataResult(releases=[cand], source_provider="musicbrainz"),
+        )
+        assert p2.session.disc_number == 3
+        assert p2.session.disc_number_source == "fallback"
+        assert "Disc 3" in p2.album_title_lbl.text()
+        assert lookups and lookups[0]["disc_number"] == 3
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_inspect_disc_timeout_falls_back_to_cdrdao_and_resolves_discid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When whipper info times out, secondary cdrdao TOC fallback computes DiscID and resolves Disc 3."""
+    import time
+
+    from whipit.metadata.discid import compute_mb_discid
+    from whipit.models import DiscTOCInfo, ReleaseOption
+    from whipit.ripping.pre_emphasis import PreEmphasisResult
+    from whipit.services.metadata_aggregator_service import AggregatedMetadataResult
+
+    fb_toc = DiscTOCInfo(
+        first_track=1,
+        last_audio_track=2,
+        track_offsets=[150, 15150],
+        leadout_offset=30150,
+    )
+    expected_discid = compute_mb_discid(fb_toc)
+
+    monkeypatch.setattr("whipit.ripping.identify.drive_has_disc", lambda *a, **kw: True)
+    monkeypatch.setattr("whipit.ripping.identify.unmount_cdda_device", lambda *a, **kw: None)
+    monkeypatch.setattr("whipit.ripping.identify.release_drive_locks", lambda *a, **kw: None)
+    monkeypatch.setattr("whipit.ripping.identify.read_toc_via_ioctl", lambda *a, **kw: None)
+
+    class BlockingStdout:
+        def readline(self):
+            time.sleep(5.0)
+            return ""
+
+        def close(self):
+            pass
+
+    class HangingProc:
+        def __init__(self, *a, **kw):
+            self.stdout = BlockingStdout()
+            self.returncode = None
+            self.pid = 77777
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr("subprocess.Popen", HangingProc)
+    monkeypatch.setattr("os.getpgid", lambda pid: pid)
+    monkeypatch.setattr("os.killpg", lambda pgid, sig: None)
+
+    pe_calls = 0
+
+    def mock_detect_pe(dev, **kw):
+        nonlocal pe_calls
+        pe_calls += 1
+        return PreEmphasisResult(scan_performed=True, toc=fb_toc)
+
+    monkeypatch.setattr("whipit.ripping.identify.detect_pre_emphasis", mock_detect_pe)
+
+    seen_agg: dict = {}
+
+    def mock_resolve_by_toc(self, toc, *, disc_id=None, **kw):
+        seen_agg["toc"] = toc
+        seen_agg["disc_id"] = disc_id
+        return AggregatedMetadataResult(
+            releases=[
+                ReleaseOption(
+                    mbid="bd6df540-a985-49a4-bde0-4a63e1c382a0",
+                    artist="Daddy Cool",
+                    title="Totally Cool",
+                    disc_number=3,
+                    total_discs=3,
+                    tracks=[TrackInfo(number=1, title="Disc 3 Track 1")],
+                )
+            ],
+            source_provider="musicbrainz",
+            checked_providers=["musicbrainz"],
+        )
+
+    monkeypatch.setattr(
+        "whipit.services.metadata_aggregator_service.MetadataAggregatorService.resolve_by_toc",
+        mock_resolve_by_toc,
+    )
+
+    res = inspect_disc("/dev/sr2", timeout=2.1)
+    assert pe_calls == 1
+    assert seen_agg["disc_id"] == expected_discid
+    assert res.success is True
+    assert res.disc_number == 3
+    assert res.total_discs == 3
+    assert res.disc_id == expected_discid
+    assert res.mb_lookup_url is not None and expected_discid in res.mb_lookup_url
+
+
+def test_inspect_disc_timeout_falls_back_to_cd_discid_when_cdrdao_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Falls back to cd-discid when cdrdao returns no TOC after whipper info timeout."""
+    import subprocess
+    import time
+
+    from whipit.ripping.identify import _parse_cd_discid_output
+    from whipit.ripping.pre_emphasis import PreEmphasisResult
+    from whipit.services.metadata_aggregator_service import AggregatedMetadataResult
+
+    parsed = _parse_cd_discid_output("12018d02 2 150 15150 402\n")
+    assert parsed is not None
+    assert parsed.last_audio_track == 2
+    assert parsed.track_offsets == [150, 15150]
+    assert parsed.leadout_offset == 30150
+    assert _parse_cd_discid_output("invalid output") is None
+
+    monkeypatch.setattr("whipit.ripping.identify.drive_has_disc", lambda *a, **kw: True)
+    monkeypatch.setattr("whipit.ripping.identify.unmount_cdda_device", lambda *a, **kw: None)
+    monkeypatch.setattr("whipit.ripping.identify.release_drive_locks", lambda *a, **kw: None)
+    monkeypatch.setattr("whipit.ripping.identify.read_toc_via_ioctl", lambda *a, **kw: None)
+
+    class BlockingStdout:
+        def readline(self):
+            time.sleep(5.0)
+            return ""
+
+        def close(self):
+            pass
+
+    class HangingProc:
+        def __init__(self, *a, **kw):
+            self.stdout = BlockingStdout()
+            self.returncode = None
+            self.pid = 77778
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr("subprocess.Popen", HangingProc)
+    monkeypatch.setattr("os.getpgid", lambda pid: pid)
+    monkeypatch.setattr("os.killpg", lambda pgid, sig: None)
+    monkeypatch.setattr(
+        "whipit.ripping.identify.detect_pre_emphasis",
+        lambda *a, **kw: PreEmphasisResult(scan_performed=False),
+    )
+    monkeypatch.setattr("whipit.ripping.identify.shutil.which", lambda cmd: "/usr/bin/cd-discid" if cmd == "cd-discid" else None)
+    monkeypatch.setattr(
+        "whipit.ripping.identify.subprocess.run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="12018d02 2 150 15150 402\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        "whipit.services.metadata_aggregator_service.MetadataAggregatorService.resolve_by_toc",
+        lambda self, *a, **kw: AggregatedMetadataResult(checked_providers=["musicbrainz"]),
+    )
+
+    res = inspect_disc("/dev/sr2", timeout=2.1)
+    assert res.toc is not None
+    assert res.toc.last_audio_track == 2
+    assert res.disc_id is not None
+    assert res.tracks_count == 2
+    assert res.mb_lookup_url is not None
+
+
+def test_inspect_disc_timeout_skips_fallback_when_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fallback TOC scans are skipped if cancel_event is already set."""
+    import threading
+    import time
+
+    cancel_evt = threading.Event()
+    monkeypatch.setattr("whipit.ripping.identify.drive_has_disc", lambda *a, **kw: True)
+    monkeypatch.setattr("whipit.ripping.identify.unmount_cdda_device", lambda *a, **kw: None)
+
+    class BlockingStdout:
+        def readline(self):
+            cancel_evt.set()
+            time.sleep(0.2)
+            return ""
+
+        def close(self):
+            pass
+
+    class HangingProc:
+        def __init__(self, *a, **kw):
+            self.stdout = BlockingStdout()
+            self.returncode = -15
+            self.pid = 77779
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr("subprocess.Popen", HangingProc)
+    monkeypatch.setattr("os.getpgid", lambda pid: pid)
+    monkeypatch.setattr("os.killpg", lambda pgid, sig: None)
+
+    pe_called = False
+
+    def spy_pe(*a, **kw):
+        nonlocal pe_called
+        pe_called = True
+        raise AssertionError("detect_pre_emphasis should not run when cancelled")
+
+    monkeypatch.setattr("whipit.ripping.identify.detect_pre_emphasis", spy_pe)
+
+    res = inspect_disc("/dev/sr2", timeout=5.0, cancel_event=cancel_evt)
+    assert res.success is False
+    assert pe_called is False
+    assert "cancelled" in (res.error_message or "").lower()
+
+
+def test_inspect_disc_timeout_falls_back_to_ioctl_when_cdrdao_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When whipper and cdrdao stall and cd-discid is absent, ioctl TOC still resolves Disc 3."""
+    import logging
+    import time
+
+    from whipit.metadata.discid import compute_mb_discid
+    from whipit.models import DiscTOCInfo, ReleaseOption
+    from whipit.ripping.pre_emphasis import PreEmphasisResult
+    from whipit.services.metadata_aggregator_service import AggregatedMetadataResult
+
+    ioctl_toc = DiscTOCInfo(
+        first_track=1,
+        last_audio_track=2,
+        track_offsets=[150, 15150],
+        leadout_offset=30150,
+    )
+    expected_discid = compute_mb_discid(ioctl_toc)
+    seen_pe_kwargs: dict = {}
+
+    monkeypatch.setattr("whipit.ripping.identify.drive_has_disc", lambda *a, **kw: True)
+    monkeypatch.setattr("whipit.ripping.identify.unmount_cdda_device", lambda *a, **kw: None)
+    monkeypatch.setattr("whipit.ripping.identify.release_drive_locks", lambda *a, **kw: None)
+    monkeypatch.setattr("whipit.ripping.identify.read_toc_via_ioctl", lambda *a, **kw: ioctl_toc)
+
+    class BlockingStdout:
+        def readline(self):
+            time.sleep(5.0)
+            return ""
+
+        def close(self):
+            pass
+
+    class HangingProc:
+        def __init__(self, *a, **kw):
+            self.stdout = BlockingStdout()
+            self.returncode = None
+            self.pid = 77780
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr("subprocess.Popen", HangingProc)
+    monkeypatch.setattr("os.getpgid", lambda pid: pid)
+    monkeypatch.setattr("os.killpg", lambda pgid, sig: None)
+
+    def mock_stalled_pe(dev, **kw):
+        seen_pe_kwargs.update(kw)
+        return PreEmphasisResult(
+            scan_performed=False,
+            timed_out=True,
+            error_message="Pre-emphasis scan stalled after 2s.",
+        )
+
+    monkeypatch.setattr("whipit.ripping.identify.detect_pre_emphasis", mock_stalled_pe)
+    monkeypatch.setattr("whipit.ripping.identify.shutil.which", lambda cmd: None)
+    monkeypatch.setattr(
+        "whipit.services.metadata_aggregator_service.MetadataAggregatorService.resolve_by_toc",
+        lambda self, toc, *, disc_id=None, **kw: AggregatedMetadataResult(
+            releases=[
+                ReleaseOption(
+                    mbid="bd6df540-a985-49a4-bde0-4a63e1c382a0",
+                    artist="Daddy Cool",
+                    title="Totally Cool",
+                    disc_number=3,
+                    total_discs=3,
+                    tracks=[TrackInfo(number=1, title="Disc 3 Track 1")],
+                )
+            ],
+            source_provider="musicbrainz",
+            checked_providers=["musicbrainz"],
+        ),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="whipit.ripping.identify"):
+        res = inspect_disc("/dev/sr2", timeout=2.1)
+
+    assert seen_pe_kwargs["stall_timeout"] == seen_pe_kwargs["timeout"]
+    assert res.success is True
+    assert res.disc_id == expected_discid
+    assert res.disc_number == 3
+    assert res.total_discs == 3
+    assert any("Subcode/pre-emphasis scan incomplete" in r.message for r in caplog.records)
+
+
+def test_sync_multi_disc_ignores_unrelated_identifying_panel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unrelated drive failing/finishing identification must not trigger a redundant sync pass."""
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.ui.gui.main_window import MainWindow
+
+    monkeypatch.setattr(MainWindow, "_trigger_drive_poll", lambda self: None)
+    monkeypatch.setattr(MainWindow, "_startup_checks", lambda self: None)
+    monkeypatch.setattr(
+        "whipit.ui.gui.main_window.get_drives_with_hardware_ids",
+        lambda: [("/dev/sr0", "DRIVE_A"), ("/dev/sr1", "DRIVE_B"), ("/dev/sr2", "DRIVE_C")],
+    )
+
+    class RunningIdentify:
+        def isRunning(self) -> bool:
+            return True
+
+    _ = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        p0 = win.drive_panels["/dev/sr0"]
+        p1 = win.drive_panels["/dev/sr1"]
+        p2 = win.drive_panels["/dev/sr2"]
+
+        for p, d_num in ((p0, 1), (p1, 2)):
+            p.session.artist = "Daddy Cool"
+            p.session.title = "Totally Cool"
+            p.session.disc_number = d_num
+            p.session.total_discs = 3
+            p.session.mbid = "bd6df540-a985-49a4-bde0-4a63e1c382a0"
+            p.session.disc_number_source = "toc"
+            p.session.is_disc_loaded = True
+
+        p2.session.artist = "Unknown Artist"
+        p2.session.title = "Unknown Album"
+        p2.session.is_disc_loaded = True
+        p2.identify_worker = RunningIdentify()  # type: ignore[assignment]
+
+        group_calls = 0
+        orig_group = MainWindow._group_multi_disc_panels
+
+        def spy_group(ready_panels):
+            nonlocal group_calls
+            group_calls += 1
+            return orig_group(ready_panels)
+
+        monkeypatch.setattr(MainWindow, "_group_multi_disc_panels", staticmethod(spy_group))
+
+        win._sync_multi_disc_release_overrides()
+        assert group_calls == 1
+
+        # Unrelated sr2 finishes identifying with Unknown Artist -> must not re-run sync
+        p2.identify_worker = None
+        win._sync_multi_disc_release_overrides()
+        assert group_calls == 1
+
+        # Once sr2 resolves to the matching album, sync must run
+        p2.session.artist = "Daddy Cool"
+        p2.session.title = "Totally Cool"
+        p2.session.disc_number = 1
+        p2.session.total_discs = 3
+        p2.session.disc_number_source = "fallback"
+        win._sync_multi_disc_release_overrides()
+        assert group_calls == 2
+        assert p2.session.disc_number == 3
+    finally:
+        win.drive_panels["/dev/sr2"].identify_worker = None
+        win.close()
+        win.deleteLater()

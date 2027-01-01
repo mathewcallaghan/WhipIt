@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import Collection, List, Optional
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from PyQt6.QtWidgets import QWidget
@@ -348,11 +348,13 @@ class BarcodeLookupWorker(QThread):
         self,
         query: str,
         expected_tracks: Optional[int] = None,
+        occupied_disc_numbers: Optional[Collection[int]] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
         self.query = query.strip()
         self.expected_tracks = expected_tracks
+        self.occupied_disc_numbers = set(occupied_disc_numbers) if occupied_disc_numbers else None
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -369,6 +371,7 @@ class BarcodeLookupWorker(QThread):
             res = MetadataAggregatorService().resolve_by_barcode(
                 self.query,
                 expected_tracks=self.expected_tracks,
+                occupied_disc_numbers=self.occupied_disc_numbers,
                 cancel_event=self._cancel_event,
                 timeout=12.0,
             )

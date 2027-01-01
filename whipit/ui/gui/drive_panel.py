@@ -1651,6 +1651,47 @@ class DrivePanel(QWidget):
             return
         self._start_barcode_lookup(query.strip())
 
+    def _get_sibling_disc_numbers(
+        self,
+        mbid: Optional[str] = None,
+        discogs_release_id: Optional[str] = None,
+    ) -> set[int]:
+        win = self.window()
+        panels = getattr(win, "drive_panels", None) if win is not None else None
+        if not isinstance(panels, dict):
+            return set()
+        target_mbid = (mbid or "").strip().lower() or None
+        target_dg = (discogs_release_id or "").strip() or None
+        if not target_mbid and not target_dg:
+            return set()
+        occupied: set[int] = set()
+        for sibling in panels.values():
+            if sibling is self:
+                continue
+            if not sibling.session.is_disc_loaded or sibling.session.disc_number is None:
+                continue
+            sib_mbid = (sibling.session.mbid or "").strip().lower() or None
+            sib_dg = (sibling.session.discogs_release_id or "").strip() or None
+            if (target_mbid and sib_mbid == target_mbid) or (target_dg and sib_dg == target_dg):
+                occupied.add(int(sibling.session.disc_number))
+        return occupied
+
+    def _slot_fallback_release(self, release: ReleaseOption) -> Tuple[Optional[int], bool]:
+        tot = release.total_discs
+        if tot is None or tot <= 1:
+            return release.disc_number, False
+        prov = getattr(release, "source_provider", "musicbrainz") or "musicbrainz"
+        dg_id = release.external_id if prov == "discogs" else None
+        occupied = self._get_sibling_disc_numbers(mbid=release.mbid, discogs_release_id=dg_id)
+        if not occupied:
+            return release.disc_number, False
+        if release.disc_number is not None and release.disc_number not in occupied:
+            return release.disc_number, False
+        for slot in range(1, tot + 1):
+            if slot not in occupied:
+                return slot, True
+        return release.disc_number, False
+
     def _start_barcode_lookup(self, query: str) -> None:
         expected_tracks: Optional[int] = None
         if self._last_inspection and self._last_inspection.tracks_count:
@@ -1658,13 +1699,30 @@ class DrivePanel(QWidget):
         elif self.session.tracks:
             expected_tracks = len(self.session.tracks)
 
+        occupied = (
+            self._get_sibling_disc_numbers(
+                mbid=self.session.mbid,
+                discogs_release_id=self.session.discogs_release_id,
+            )
+            if (self.session.mbid or self.session.discogs_release_id)
+            else None
+        )
+
         self._set_controls_running(True)
         self.rip_progress_bar.setRange(0, 0)
         self.rip_progress_bar.setFormat(f"Looking up barcode {query}...")
         self.phase_detail_lbl.setText(f"Searching configured providers for '{query}'...")
 
         WorkerClass = _get_override("BarcodeLookupWorker", BarcodeLookupWorker)
-        self.barcode_worker = WorkerClass(query, expected_tracks=expected_tracks, parent=None)
+        try:
+            self.barcode_worker = WorkerClass(
+                query,
+                expected_tracks=expected_tracks,
+                occupied_disc_numbers=occupied,
+                parent=None,
+            )
+        except TypeError:
+            self.barcode_worker = WorkerClass(query, expected_tracks=expected_tracks, parent=None)
         tracker = _get_override("_track_detached_worker", lambda w: w)
         tracker(self.barcode_worker)
         self.barcode_worker.lookup_completed.connect(self._on_barcode_lookup_finished)
@@ -1692,7 +1750,19 @@ class DrivePanel(QWidget):
         if releases:
             chosen = releases[0]
             self.session.matching_releases = releases
-            self.session.select_release(chosen)
+            self.session.select_release(chosen, disc_number_source="fallback")
+            slotted_disc, was_reassigned = self._slot_fallback_release(chosen)
+            if was_reassigned and slotted_disc is not None:
+                logger.debug(
+                    "[%s] Context-aware barcode slotting reassigned Disc %s -> Disc %d (mbid=%s)",
+                    self.device_path,
+                    chosen.disc_number,
+                    slotted_disc,
+                    chosen.mbid,
+                )
+                self.session.disc_number = slotted_disc
+                self.session.disc_number_source = "fallback"
+                self.session.tracks.clear()
             prov = getattr(chosen, "source_provider", None) or "musicbrainz"
             if prov == "discogs" and chosen.external_id:
                 self.session.discogs_url = f"https://www.discogs.com/release/{chosen.external_id}"
@@ -1711,7 +1781,7 @@ class DrivePanel(QWidget):
             )
             self.uncataloged_badge.setVisible(True)
             self.album_title_lbl.setText(self.session.display_title)
-            self._populate_track_table(list(chosen.tracks))
+            self._populate_track_table(list(self.session.tracks))
             self._update_links_display()
             self.phase_detail_lbl.setText(f"✓ Barcode match ({prov_disp}): {self.session.display_title}")
             self.log_emitted.emit(
@@ -1745,8 +1815,8 @@ class DrivePanel(QWidget):
 
             if prov == "musicbrainz" and chosen.mbid and _MBID_RE.fullmatch(chosen.mbid.strip()):
                 cache_key = (chosen.mbid, self.session.disc_number)
-                if chosen.tracks:
-                    self._release_cache[cache_key] = (self.session.discogs_url or None, list(chosen.tracks))
+                if self.session.tracks:
+                    self._release_cache[cache_key] = (self.session.discogs_url or None, list(self.session.tracks))
                 elif cache_key in self._release_cache and self._release_cache[cache_key][1]:
                     cached_discogs, cached_tracks = self._release_cache[cache_key]
                     self.session.discogs_url = cached_discogs or self.session.discogs_url
@@ -1860,6 +1930,8 @@ class DrivePanel(QWidget):
 
         if len(res) == 7:
             art, alb, yr, gnr, disc_num, tot_discs, updated_tracks = res
+            if disc_num != self.session.disc_number or tot_discs != self.session.total_discs:
+                self.session.disc_number_source = "user"
             self.session.disc_number = disc_num
             self.session.total_discs = tot_discs
         else:
@@ -3417,14 +3489,24 @@ class DrivePanel(QWidget):
             rel.title,
             len(rel.tracks),
         )
-        self.session.select_release(rel)
+        is_fallback = self.session.disc_number_source == "fallback" or (
+            self.uncataloged_badge.isVisible() and "barcode" in self.uncataloged_badge.text().lower()
+        )
+        self.session.select_release(rel, disc_number_source="fallback" if is_fallback else None)
+        was_reassigned = False
+        if is_fallback:
+            slotted_disc, was_reassigned = self._slot_fallback_release(rel)
+            if was_reassigned and slotted_disc is not None:
+                self.session.disc_number = slotted_disc
+                self.session.disc_number_source = "fallback"
+                self.session.tracks.clear()
         self.album_title_lbl.setText(self.session.display_title)
         self._update_links_display()
         prov = getattr(rel, "source_provider", "musicbrainz") or "musicbrainz"
         is_mb = prov == "musicbrainz" and bool(rel.mbid) and bool(_MBID_RE.fullmatch(rel.mbid.strip()))
-        self.unknown_chk.setChecked(not is_mb)
+        self.unknown_chk.setChecked(not is_mb or is_fallback)
         cache_key = (rel.mbid or f"{prov}:{rel.external_id}", self.session.disc_number)
-        if rel.tracks:
+        if rel.tracks and not was_reassigned:
             self._populate_track_table(rel.tracks)
         elif cache_key in self._release_cache and self._release_cache[cache_key][1]:
             cached_discogs, cached_tracks = self._release_cache[cache_key]

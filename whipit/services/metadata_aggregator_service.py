@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 import re
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Collection, Dict, List, Optional, Sequence
 
 from whipit.audio.metadata import _MBID_RE, ReleaseDetails, clean_album_title, fetch_release_details
 from whipit.config import UserPreferences, load_preferences
@@ -65,6 +65,51 @@ def _matches_expected_tracks(rel: ReleaseOption, expected_tracks: Optional[int])
     if not expected_tracks or not rel.tracks:
         return True
     return len(rel.tracks) == expected_tracks
+
+
+def _apply_context_disc_slot(
+    rel: ReleaseOption,
+    occupied_disc_numbers: Optional[Collection[int]],
+    *,
+    provider_id: str,
+) -> ReleaseOption:
+    """Re-slots a multi-disc fallback candidate to the lowest unused disc number."""
+    if not occupied_disc_numbers:
+        return rel
+    tot = rel.total_discs
+    if tot is None or tot <= 1:
+        return rel
+    used = {int(d) for d in occupied_disc_numbers if isinstance(d, int) and d >= 1}
+    if not used:
+        return rel
+    if rel.disc_number is not None and rel.disc_number not in used:
+        return rel
+    target_slot: Optional[int] = None
+    for slot in range(1, tot + 1):
+        if slot not in used:
+            target_slot = slot
+            break
+    if target_slot is None or target_slot == rel.disc_number:
+        return rel
+
+    updates: Dict[str, Any] = {"disc_number": target_slot}
+    if rel.tracks:
+        resolved_tracks: Optional[List[TrackInfo]] = None
+        if provider_id == "musicbrainz" and rel.mbid:
+            from whipit.metadata.cache import read_cached_json
+            from whipit.metadata.providers.musicbrainz_provider import _parse_tracks_from_medium
+
+            cached = read_cached_json("mb_release", rel.mbid.strip().lower())
+            media = cached.get("media") if isinstance(cached, dict) else None
+            if isinstance(media, list):
+                medium = next(
+                    (m for m in media if isinstance(m, dict) and m.get("position") == target_slot),
+                    None,
+                )
+                if medium is not None:
+                    resolved_tracks = _parse_tracks_from_medium(medium)
+        updates["tracks"] = resolved_tracks if resolved_tracks is not None else []
+    return rel.model_copy(update=updates)
 
 
 class MetadataAggregatorService:
@@ -310,6 +355,7 @@ class MetadataAggregatorService:
         query: str,
         *,
         expected_tracks: Optional[int] = None,
+        occupied_disc_numbers: Optional[Collection[int]] = None,
         cancel_event: Optional[threading.Event] = None,
         timeout: float = 10.0,
     ) -> AggregatedMetadataResult:
@@ -392,9 +438,14 @@ class MetadataAggregatorService:
                                 )
                         else:
                             chosen_rel = cand
+                        slotted = _apply_context_disc_slot(
+                            chosen_rel,
+                            occupied_disc_numbers,
+                            provider_id="musicbrainz",
+                        )
                         hydrated.append(
-                            chosen_rel.model_copy(
-                                update={"title": clean_album_title(chosen_rel.title, disambiguation=chosen_rel.disambiguation)}
+                            slotted.model_copy(
+                                update={"title": clean_album_title(slotted.title, disambiguation=slotted.disambiguation)}
                             )
                         )
                     matched = [r for r in hydrated if _matches_expected_tracks(r, expected_tracks)]
@@ -457,7 +508,11 @@ class MetadataAggregatorService:
                             cancel_event=cancel_event,
                         )
                         if det_res.releases:
-                            r = det_res.releases[0]
+                            r = _apply_context_disc_slot(
+                                det_res.releases[0],
+                                occupied_disc_numbers,
+                                provider_id="discogs",
+                            )
                             hydrated.append(
                                 r.model_copy(update={"title": clean_album_title(r.title, disambiguation=r.disambiguation)})
                             )

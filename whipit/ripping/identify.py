@@ -7,6 +7,7 @@ import logging
 import os
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -15,11 +16,13 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
 
 from whipit.audio.metadata import clean_album_title
-from whipit.config import drive_has_disc
+from whipit.config import drive_has_disc, release_drive_locks
 from whipit.inhibit import unmount_cdda_device
+from whipit.metadata.discid import compute_mb_discid, estimate_toc_duration_seconds
 from whipit.models import DiscTOCInfo, ReleaseOption, TrackInfo
 from whipit.ripping.pre_emphasis import detect_pre_emphasis
 from whipit.ripping.reports import merge_toc_info, parse_toc_from_mb_lookup_url
+from whipit.ripping.toc_ioctl import read_toc_via_ioctl
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +91,99 @@ def format_duration(dur_str: Optional[str]) -> Optional[str]:
         return dur_str.split(".")[0]
     except Exception:
         return dur_str
+
+
+def _format_seconds_mm_ss(seconds: float) -> str:
+    tot = max(0, int(round(seconds)))
+    h, rem = divmod(tot, 3600)
+    m, s = divmod(rem, 60)
+    return f"{m:02d}:{s:02d}" if h == 0 else f"{h}:{m:02d}:{s:02d}"
+
+
+def _build_mb_lookup_url(toc: DiscTOCInfo, disc_id: str) -> str:
+    tracks_count = toc.last_audio_track - toc.first_track + 1
+    toc_vals = [toc.first_track, toc.last_audio_track, toc.leadout_offset, *toc.track_offsets]
+    toc_str = "+".join(str(v) for v in toc_vals)
+    return f"https://musicbrainz.org/cdtoc/attach?id={disc_id}&tracks={tracks_count}&toc={toc_str}"
+
+
+def _parse_cd_discid_output(stdout: str) -> Optional[DiscTOCInfo]:
+    parts = (stdout or "").strip().split()
+    if len(parts) < 4:
+        return None
+    try:
+        n_tracks = int(parts[1])
+        if not (1 <= n_tracks <= 99) or len(parts) != n_tracks + 3:
+            return None
+        offsets = [int(tok) for tok in parts[2 : 2 + n_tracks]]
+        total_seconds = int(parts[2 + n_tracks])
+        leadout = total_seconds * 75
+        if leadout <= offsets[-1]:
+            return None
+        pregap = max(0, offsets[0] - 150) if offsets[0] > 150 else 0
+        return DiscTOCInfo(
+            first_track=1,
+            last_audio_track=n_tracks,
+            track_offsets=offsets,
+            leadout_offset=leadout,
+            pregap_frames=pregap,
+        )
+    except (ValueError, TypeError):
+        return None
+
+
+def _read_toc_via_cd_discid(
+    device_path: str,
+    timeout: float = 10.0,
+    cancel_event: Optional[threading.Event] = None,
+) -> Optional[DiscTOCInfo]:
+    """Lightweight fallback TOC scan using cd-discid when whipper/cdrdao fail."""
+    if cancel_event and cancel_event.is_set():
+        return None
+    if not shutil.which("cd-discid"):
+        logger.debug("[%s] cd-discid not installed; skipping cd-discid fallback", device_path)
+        return None
+    try:
+        logger.debug("[%s] Running fallback TOC scan: cd-discid %s", device_path, device_path)
+        res = subprocess.run(
+            ["cd-discid", device_path],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, float(timeout)),
+            check=False,
+        )
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            logger.debug("[%s] cd-discid exited with status %s", device_path, res.returncode)
+            return None
+        return _parse_cd_discid_output(res.stdout)
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        logger.debug("[%s] cd-discid fallback failed: %s", device_path, exc)
+        return None
+
+
+def _log_pre_emphasis_result(device_path: str, pe_res: object) -> None:
+    subcode = getattr(pe_res, "subcode", None)
+    scan_performed = bool(getattr(pe_res, "scan_performed", False))
+    timed_out = bool(getattr(pe_res, "timed_out", False))
+    error_message = getattr(pe_res, "error_message", None)
+    tracks = list(getattr(pe_res, "tracks", ()) or ())
+    logger.debug(
+        "[%s] Pre-emphasis/subcode scan finished: scan_performed=%s timed_out=%s "
+        "pre_emphasis=%s has_subcode=%s error=%r",
+        device_path,
+        scan_performed,
+        timed_out,
+        tracks,
+        bool(subcode and subcode.has_meaningful_data),
+        error_message,
+    )
+    if timed_out or (not scan_performed and error_message):
+        logger.warning(
+            "[%s] Subcode/pre-emphasis scan incomplete: %s",
+            device_path,
+            error_message or "timed out",
+        )
 
 
 def _terminate_process_group(proc: subprocess.Popen, timeout: float = 1.0) -> None:
@@ -482,15 +578,77 @@ def inspect_disc(
                     )
                 )
 
+    has_pre_emphasis = False
+    pre_emphasis_tracks: List[int] = []
+    pre_emphasis_source: Optional[str] = None
+    cdrdao_toc: Optional[DiscTOCInfo] = None
+    cdrdao_subcode = None
+    fallback_scan_done = False
+    fallback_toc_recovered = False
+    fb_timeout = min(20.0, timeout)
+
     if timed_out and not matching_releases:
-        return DiscInspectionResult(
-            success=False,
-            duration=duration,
-            tracks_count=tracks_count,
-            mb_lookup_url=mb_lookup_url,
-            raw_output=out,
-            error_message=f"Timeout ({timeout:.0f}s) while inspecting disc in {device_path}.",
+        can_fallback = (
+            timeout >= 2.0
+            and not (cancel_event and cancel_event.is_set())
+            and "no cd detected" not in out.lower()
         )
+        if can_fallback:
+            logger.warning(
+                "[%s] whipper info timed out after %.0fs; attempting secondary TOC fallback scan.",
+                device_path,
+                timeout,
+            )
+            try:
+                release_drive_locks(device_path)
+            except OSError:
+                pass
+            ioctl_toc = read_toc_via_ioctl(device_path)
+            if ioctl_toc is not None:
+                logger.info(
+                    "[%s] Recovered TOC via kernel ioctl (%d audio track(s)).",
+                    device_path,
+                    ioctl_toc.last_audio_track - ioctl_toc.first_track + 1,
+                )
+            pe_res = detect_pre_emphasis(
+                device_path,
+                timeout=fb_timeout,
+                stall_timeout=fb_timeout,
+                cancel_event=cancel_event,
+                fast_toc=True,
+            )
+            fallback_scan_done = True
+            if pe_res.cancelled or (cancel_event and cancel_event.is_set()):
+                return DiscInspectionResult(
+                    success=False,
+                    raw_output=out,
+                    error_message="Disc inspection cancelled.",
+                )
+            _log_pre_emphasis_result(device_path, pe_res)
+            has_pre_emphasis = pe_res.has_pre_emphasis
+            pre_emphasis_tracks = list(pe_res.tracks)
+            pre_emphasis_source = pe_res.source if pe_res.has_pre_emphasis else None
+            cdrdao_toc = merge_toc_info(ioctl_toc, getattr(pe_res, "toc", None))
+            cdrdao_subcode = getattr(pe_res, "subcode", None)
+            if cdrdao_toc is None and not (cancel_event and cancel_event.is_set()):
+                cdrdao_toc = _read_toc_via_cd_discid(
+                    device_path,
+                    timeout=min(10.0, fb_timeout),
+                    cancel_event=cancel_event,
+                )
+            if cdrdao_toc is not None or (cdrdao_subcode is not None and cdrdao_subcode.has_meaningful_data):
+                fallback_toc_recovered = True
+                logger.info("[%s] Secondary TOC fallback succeeded after whipper info timeout.", device_path)
+
+        if not fallback_toc_recovered:
+            return DiscInspectionResult(
+                success=False,
+                duration=duration,
+                tracks_count=tracks_count,
+                mb_lookup_url=mb_lookup_url,
+                raw_output=out,
+                error_message=f"Timeout ({timeout:.0f}s) while inspecting disc in {device_path}.",
+            )
 
     if "no CD detected" in out.lower():
         return DiscInspectionResult(
@@ -584,18 +742,19 @@ def inspect_disc(
         else:
             err_msg = "Failed to inspect disc metadata."
 
-    has_pre_emphasis = False
-    pre_emphasis_tracks: List[int] = []
-    pre_emphasis_source: Optional[str] = None
-    cdrdao_toc: Optional[DiscTOCInfo] = None
-    cdrdao_subcode = None
-    if not (cancel_event and cancel_event.is_set()) and not timed_out and "no cd detected" not in out.lower():
+    if (
+        not fallback_scan_done
+        and not (cancel_event and cancel_event.is_set())
+        and not timed_out
+        and "no cd detected" not in out.lower()
+    ):
         remaining = timeout - (time.time() - start_time)
         if remaining >= 2.0:
+            pe_timeout = min(20.0, remaining)
             pe_res = detect_pre_emphasis(
                 device_path,
-                timeout=min(20.0, remaining),
-                stall_timeout=min(12.0, remaining),
+                timeout=pe_timeout,
+                stall_timeout=pe_timeout,
                 cancel_event=cancel_event,
                 fast_toc=True,
             )
@@ -605,22 +764,7 @@ def inspect_disc(
                     raw_output=out,
                     error_message="Disc inspection cancelled.",
                 )
-            logger.debug(
-                "[%s] Pre-emphasis/subcode scan finished: scan_performed=%s timed_out=%s "
-                "pre_emphasis=%s has_subcode=%s error=%r",
-                device_path,
-                pe_res.scan_performed,
-                pe_res.timed_out,
-                list(pe_res.tracks),
-                bool(pe_res.subcode and pe_res.subcode.has_meaningful_data),
-                pe_res.error_message,
-            )
-            if pe_res.timed_out or (not pe_res.scan_performed and pe_res.error_message):
-                logger.warning(
-                    "[%s] Subcode/pre-emphasis scan incomplete: %s",
-                    device_path,
-                    pe_res.error_message or "timed out",
-                )
+            _log_pre_emphasis_result(device_path, pe_res)
             has_pre_emphasis = pe_res.has_pre_emphasis
             pre_emphasis_tracks = list(pe_res.tracks)
             pre_emphasis_source = pe_res.source if pe_res.has_pre_emphasis else None
@@ -628,6 +772,37 @@ def inspect_disc(
             cdrdao_subcode = getattr(pe_res, "subcode", None)
 
     resolved_toc = merge_toc_info(parse_toc_from_mb_lookup_url(mb_lookup_url), cdrdao_toc)
+
+    if (
+        resolved_toc is None
+        and not success
+        and not matching_releases
+        and not mb_lookup_url
+        and not disc_id
+        and not (cancel_event and cancel_event.is_set())
+        and "no cd detected" not in out.lower()
+        and (timeout - (time.time() - start_time)) >= 2.0
+    ):
+        fb_toc = read_toc_via_ioctl(device_path)
+        if fb_toc is None:
+            fb_toc = _read_toc_via_cd_discid(
+                device_path,
+                timeout=min(10.0, max(2.0, timeout - (time.time() - start_time))),
+                cancel_event=cancel_event,
+            )
+        if fb_toc is not None:
+            resolved_toc = fb_toc
+            fallback_toc_recovered = True
+
+    if resolved_toc is not None:
+        if not disc_id:
+            disc_id = compute_mb_discid(resolved_toc)
+        if tracks_count is None:
+            tracks_count = resolved_toc.last_audio_track - resolved_toc.first_track + 1
+        if duration is None:
+            duration = _format_seconds_mm_ss(estimate_toc_duration_seconds(resolved_toc))
+        if not mb_lookup_url:
+            mb_lookup_url = _build_mb_lookup_url(resolved_toc, disc_id)
 
     source_provider: Optional[str] = matching_releases[0].source_provider if matching_releases else None
     external_id: Optional[str] = matching_releases[0].external_id if matching_releases else None
@@ -639,7 +814,11 @@ def inspect_disc(
     skipped_providers: Dict[str, str] = {}
     failed_providers: Dict[str, str] = {}
 
-    if not timed_out and "no cd detected" not in out.lower() and not (cancel_event and cancel_event.is_set()):
+    if (
+        (not timed_out or fallback_toc_recovered)
+        and "no cd detected" not in out.lower()
+        and not (cancel_event and cancel_event.is_set())
+    ):
         if resolved_toc is not None or (cdrdao_subcode is not None and cdrdao_subcode.has_meaningful_data) or matching_releases:
             from whipit.services.metadata_aggregator_service import MetadataAggregatorService
 
@@ -649,13 +828,18 @@ def inspect_disc(
                 or mb_lookup_failed
                 or (whipper_mb_error and not matching_releases)
             )
+            agg_timeout = (
+                min(10.0, max(2.0, fb_timeout))
+                if fallback_toc_recovered
+                else min(10.0, max(2.0, timeout - (time.time() - start_time)))
+            )
             agg_res = MetadataAggregatorService().resolve_by_toc(
                 resolved_toc,
                 disc_id=disc_id,
                 mb_releases=matching_releases,
                 subcode=cdrdao_subcode,
                 cancel_event=cancel_event,
-                timeout=min(10.0, max(2.0, timeout - (time.time() - start_time))),
+                timeout=agg_timeout,
                 mb_already_checked=mb_already_checked,
             )
             checked_providers = list(agg_res.checked_providers)

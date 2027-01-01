@@ -33,7 +33,7 @@ from PyQt6.QtWidgets import (
 )
 
 from whipit import __version__
-from whipit.audio.metadata import split_disc_suffix
+from whipit.audio.metadata import _MBID_RE, split_disc_suffix
 from whipit.config import (
     UserPreferences,
     close_tray,
@@ -191,6 +191,8 @@ class MainWindow(QMainWindow):
         self.discard_worker: Optional[DiscardWorker] = None
 
         self.drive_panels: Dict[str, DrivePanel] = {}
+        self._last_multidisc_sync_state: Optional[Tuple[Any, ...]] = None
+        self._in_multidisc_sync: bool = False
         self._fallback_panel = DrivePanel(device=None, prefs=self.prefs, parent=self)
         self._fallback_panel.log_emitted.connect(self._append_console)
 
@@ -599,107 +601,203 @@ class MainWindow(QMainWindow):
                 return f"Multi-disc set detected: {art} — {alb} ({', '.join(discs_info)})"
         return None
 
-    def _sync_multi_disc_release_overrides(self) -> None:
-        ready_panels = [
-            p for p in self.drive_panels.values()
-            if p.session.artist != "Unknown Artist" and p.session.is_disc_loaded
-        ]
-        if len(ready_panels) < 2:
+    def _compute_multidisc_sync_state(self) -> Tuple[Any, ...]:
+        snapshot: List[Tuple[Any, ...]] = []
+        for dev in sorted(self.drive_panels.keys()):
+            p = self.drive_panels[dev]
+            if not p.session.is_disc_loaded or p.session.artist == "Unknown Artist":
+                continue
+            base_title, _, _ = split_disc_suffix(p.session.title)
+            norm_art = re.sub(r"\s+", " ", p.session.artist or "").strip().lower()
+            norm_title = re.sub(r"\s+", " ", base_title or "").strip().lower()
+            snapshot.append(
+                (
+                    p.device_path,
+                    bool(p.session.is_disc_loaded),
+                    bool(_is_worker_running(p.worker)),
+                    bool(_is_worker_running(p.identify_worker)),
+                    norm_art,
+                    norm_title,
+                    p.session.artist,
+                    p.session.title,
+                    p.session.disc_number,
+                    p.session.total_discs,
+                    p.session.mbid,
+                    bool(p.session.mb_release_overridden),
+                    bool(p.session.auto_mb_release_overridden),
+                    getattr(p.session, "disc_number_source", None),
+                )
+            )
+        return tuple(snapshot)
+
+    @staticmethod
+    def _is_confirmed_disc_panel(panel: DrivePanel) -> bool:
+        src = getattr(panel.session, "disc_number_source", None)
+        if src in ("toc", "user"):
+            return True
+        return bool(panel.session.mb_release_overridden and not panel.session.auto_mb_release_overridden)
+
+    def _sync_multi_disc_release_overrides(self, force: bool = False) -> None:
+        if self._in_multidisc_sync:
+            return
+        cur_state = self._compute_multidisc_sync_state()
+        if not force and cur_state == self._last_multidisc_sync_state:
             return
 
-        by_album = self._group_multi_disc_panels(ready_panels)
-        for panels in by_album.values():
-            if len(panels) < 2:
-                continue
-            if any(_is_worker_running(p.identify_worker) for p in panels):
-                continue
+        self._in_multidisc_sync = True
+        try:
+            ready_panels = [
+                p for p in self.drive_panels.values()
+                if p.session.artist != "Unknown Artist" and p.session.is_disc_loaded
+            ]
+            if len(ready_panels) < 2:
+                return
 
-            # Canonicalize artist/album title casing and strip trailing '(Disc N)' suffixes across idle panels
-            canon_source = next(
-                (p for p in panels if split_disc_suffix(p.session.title)[1] is None),
-                panels[0],
-            )
-            canon_artist = re.sub(r"\s+", " ", canon_source.session.artist or "").strip()
-            canon_title, _, _ = split_disc_suffix(canon_source.session.title)
-            canon_title = re.sub(r"\s+", " ", canon_title or "").strip()
-            pending_title_refresh: List[DrivePanel] = []
-            for p in panels:
-                if _is_worker_running(p.worker):
+            by_album = self._group_multi_disc_panels(ready_panels)
+            for panels in by_album.values():
+                if len(panels) < 2:
                     continue
-                base_t, parsed_d, parsed_tot = split_disc_suffix(p.session.title)
-                updated_ui = False
-                if canon_artist and p.session.artist != canon_artist:
-                    p.session.artist = canon_artist
-                    updated_ui = True
-                if parsed_d is not None and p.session.disc_number is None:
-                    p.session.disc_number = parsed_d
-                    updated_ui = True
-                if parsed_tot is not None and p.session.total_discs is None:
-                    p.session.total_discs = parsed_tot
-                    updated_ui = True
-                if canon_title and p.session.title != canon_title and (parsed_d is not None or base_t.lower() == canon_title.lower()):
-                    p.session.title = canon_title
-                    updated_ui = True
-                if updated_ui:
-                    pending_title_refresh.append(p)
-
-            taken_discs = {p.session.disc_number for p in panels if p.session.disc_number is not None}
-            known_totals = [p.session.total_discs for p in panels if p.session.total_discs is not None]
-            target_total = max([len(panels), *known_totals, *taken_discs])
-            next_disc = 1
-            for p in panels:
-                if _is_worker_running(p.worker):
+                if any(_is_worker_running(p.identify_worker) for p in panels):
                     continue
-                disc_updated = False
-                if p.session.disc_number is None:
-                    while next_disc in taken_discs:
-                        next_disc += 1
-                    p.session.disc_number = next_disc
-                    taken_discs.add(next_disc)
-                    disc_updated = True
-                if (p.session.total_discs or 0) < target_total:
-                    p.session.total_discs = target_total
-                    disc_updated = True
-                if disc_updated or p in pending_title_refresh:
-                    p.album_title_lbl.setText(p.session.display_title)
 
-            mbids = {p.session.mbid for p in panels}
-            manual_override = any(
-                p.session.mb_release_overridden and not p.session.auto_mb_release_overridden
-                for p in panels
-            )
-            if manual_override or len(mbids) > 1:
+                # Canonicalize artist/album title casing and strip trailing '(Disc N)' suffixes across idle panels
+                canon_source = next(
+                    (p for p in panels if split_disc_suffix(p.session.title)[1] is None),
+                    panels[0],
+                )
+                canon_artist = re.sub(r"\s+", " ", canon_source.session.artist or "").strip()
+                canon_title, _, _ = split_disc_suffix(canon_source.session.title)
+                canon_title = re.sub(r"\s+", " ", canon_title or "").strip()
+                pending_title_refresh: List[DrivePanel] = []
                 for p in panels:
                     if _is_worker_running(p.worker):
                         continue
-                    if p.session.mbid and not p.session.mb_release_overridden:
-                        p.session.mb_release_overridden = True
-                        p.session.auto_mb_release_overridden = True
-            else:
+                    base_t, parsed_d, parsed_tot = split_disc_suffix(p.session.title)
+                    updated_ui = False
+                    if canon_artist and p.session.artist != canon_artist:
+                        p.session.artist = canon_artist
+                        updated_ui = True
+                    if parsed_d is not None and p.session.disc_number is None:
+                        p.session.disc_number = parsed_d
+                        updated_ui = True
+                    if parsed_tot is not None and p.session.total_discs is None:
+                        p.session.total_discs = parsed_tot
+                        updated_ui = True
+                    if canon_title and p.session.title != canon_title and (
+                        parsed_d is not None or base_t.lower() == canon_title.lower()
+                    ):
+                        p.session.title = canon_title
+                        updated_ui = True
+                    if updated_ui:
+                        pending_title_refresh.append(p)
+
+                # Reserve disc numbers held by confirmed (TOC/user-override) or actively ripping panels
+                claimed_discs: set[int] = set()
+                for p in panels:
+                    if p.session.disc_number is None:
+                        continue
+                    if _is_worker_running(p.worker) or self._is_confirmed_disc_panel(p):
+                        claimed_discs.add(p.session.disc_number)
+
+                collision_panels: set[DrivePanel] = set()
+                unassigned_panels: set[DrivePanel] = set()
+                for p in panels:
+                    if _is_worker_running(p.worker) or self._is_confirmed_disc_panel(p):
+                        continue
+                    if p.session.disc_number is None:
+                        unassigned_panels.add(p)
+                    elif p.session.disc_number in claimed_discs:
+                        collision_panels.add(p)
+                    else:
+                        claimed_discs.add(p.session.disc_number)
+
+                all_known_discs = [p.session.disc_number for p in panels if p.session.disc_number is not None]
+                known_totals = [p.session.total_discs for p in panels if p.session.total_discs is not None]
+                target_total = max([len(panels), *known_totals, *all_known_discs])
+                next_disc = 1
+                reassigned_with_stale_tracks: List[Tuple[DrivePanel, int]] = []
                 for p in panels:
                     if _is_worker_running(p.worker):
                         continue
-                    if p.session.auto_mb_release_overridden:
-                        p.session.mb_release_overridden = False
-                        p.session.auto_mb_release_overridden = False
+                    disc_updated = False
+                    if p in collision_panels or p in unassigned_panels:
+                        while next_disc in claimed_discs:
+                            next_disc += 1
+                        prev_disc = p.session.disc_number
+                        if prev_disc != next_disc:
+                            if p in collision_panels:
+                                logger.debug(
+                                    "Multi-disc collision resolved on %s: Disc %s -> Disc %d (of %d)",
+                                    p.device_path,
+                                    prev_disc,
+                                    next_disc,
+                                    target_total,
+                                )
+                                if p.session.mbid and p.session.tracks and _MBID_RE.fullmatch(p.session.mbid.strip()):
+                                    reassigned_with_stale_tracks.append((p, next_disc))
+                            p.session.disc_number = next_disc
+                            p.session.disc_number_source = "auto"
+                            disc_updated = True
+                        claimed_discs.add(next_disc)
+                    if (p.session.total_discs or 0) < target_total:
+                        p.session.total_discs = target_total
+                        disc_updated = True
+                    if disc_updated or p in pending_title_refresh:
+                        p.album_title_lbl.setText(p.session.display_title)
 
-            logger.debug(
-                "Multi-disc sync: album='%s — %s' panels=%s mbids=%s manual_override=%s",
-                canon_artist,
-                canon_title,
-                [
-                    (
-                        p.device_path,
-                        p.session.disc_number,
-                        p.session.total_discs,
-                        p.session.mbid,
-                        p.session.mb_release_overridden,
-                    )
+                mbids = {p.session.mbid for p in panels}
+                manual_override = any(
+                    p.session.mb_release_overridden and not p.session.auto_mb_release_overridden
                     for p in panels
-                ],
-                sorted(m for m in mbids if m),
-                manual_override,
-            )
+                )
+                if manual_override or len(mbids) > 1:
+                    for p in panels:
+                        if _is_worker_running(p.worker):
+                            continue
+                        if p.session.mbid and not p.session.mb_release_overridden:
+                            p.session.mb_release_overridden = True
+                            p.session.auto_mb_release_overridden = True
+                else:
+                    for p in panels:
+                        if _is_worker_running(p.worker):
+                            continue
+                        if p.session.auto_mb_release_overridden:
+                            p.session.mb_release_overridden = False
+                            p.session.auto_mb_release_overridden = False
+
+                logger.debug(
+                    "Multi-disc sync: album='%s — %s' panels=%s mbids=%s manual_override=%s",
+                    canon_artist,
+                    canon_title,
+                    [
+                        (
+                            p.device_path,
+                            p.session.disc_number,
+                            p.session.total_discs,
+                            p.session.mbid,
+                            p.session.mb_release_overridden,
+                        )
+                        for p in panels
+                    ],
+                    sorted(m for m in mbids if m),
+                    manual_override,
+                )
+
+                for p, new_disc in reassigned_with_stale_tracks:
+                    p.session.tracks.clear()
+                    p._populate_track_table([])
+                    p._trigger_release_details_lookup(
+                        p.session.mbid,
+                        barcode=p.session.barcode,
+                        artist=p.session.artist if p.session.artist != "Unknown Artist" else None,
+                        title=p.session.title if p.session.title != "Unknown Album" else None,
+                        expected_tracks=p._last_inspection.tracks_count if p._last_inspection else None,
+                        disc_number=new_disc,
+                        disc_id=None,
+                    )
+        finally:
+            self._last_multidisc_sync_state = self._compute_multidisc_sync_state()
+            self._in_multidisc_sync = False
 
     def _sync_multi_disc_cover_art(self) -> None:
         ready_panels = [
@@ -854,6 +952,7 @@ class MainWindow(QMainWindow):
         )
         old_panel.release_rip_on_switch()
         new_panel.adopt_rip_on_switch(worker, adapter, session_copy, last_insp, rip_start)
+        self._last_multidisc_sync_state = None
         self.tab_widget.setCurrentWidget(new_panel)
         self._update_batch_bar()
 
@@ -936,6 +1035,7 @@ class MainWindow(QMainWindow):
                 self.drive_combo.setCurrentIndex(idx)
 
         self.drive_combo.blockSignals(False)
+        self._last_multidisc_sync_state = None
         self._update_batch_bar()
         self._trigger_drive_poll()
 

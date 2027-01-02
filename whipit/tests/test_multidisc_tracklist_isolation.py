@@ -1551,3 +1551,128 @@ def test_sync_multi_disc_ignores_unrelated_identifying_panel(monkeypatch: pytest
         win.drive_panels["/dev/sr2"].identify_worker = None
         win.close()
         win.deleteLater()
+
+
+def test_sync_multi_disc_resolves_duplicate_disc_collisions_auto_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Auto-overridden fallback panel yields Disc 1 regardless of drive ordering."""
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.ui.gui.main_window import MainWindow
+
+    monkeypatch.setattr(MainWindow, "_trigger_drive_poll", lambda self: None)
+    monkeypatch.setattr(MainWindow, "_startup_checks", lambda self: None)
+    monkeypatch.setattr(
+        "whipit.ui.gui.main_window.get_drives_with_hardware_ids",
+        lambda: [("/dev/sr0", "DRIVE_A"), ("/dev/sr1", "DRIVE_B"), ("/dev/sr2", "DRIVE_C")],
+    )
+
+    _ = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        panel0 = win.drive_panels["/dev/sr0"]
+        panel1 = win.drive_panels["/dev/sr1"]
+        panel2 = win.drive_panels["/dev/sr2"]
+
+        for p in (panel0, panel1, panel2):
+            p.session.artist = "Daddy Cool"
+            p.session.title = "Totally Cool"
+            p.session.mbid = "bd6df540-a985-49a4-bde0-4a63e1c382a0"
+            p.session.total_discs = 3
+            p.session.is_disc_loaded = True
+
+        # Place auto-overridden fallback panel FIRST (sr0) to verify order independence
+        panel0.session.disc_number = 1
+        panel0.session.auto_mb_release_overridden = True
+        panel1.session.disc_number = 2
+        panel2.session.disc_number = 1
+
+        win._sync_multi_disc_release_overrides()
+
+        assert panel2.session.disc_number == 1
+        assert panel1.session.disc_number == 2
+        assert panel0.session.disc_number == 3
+        assert "Disc 3" in panel0.album_title_lbl.text()
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_sync_multi_disc_invalidates_debounce_on_discogs_release_id_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Changing discogs_release_id invalidates the multi-disc sync debounce snapshot."""
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.ui.gui.main_window import MainWindow
+
+    monkeypatch.setattr(MainWindow, "_trigger_drive_poll", lambda self: None)
+    monkeypatch.setattr(MainWindow, "_startup_checks", lambda self: None)
+    monkeypatch.setattr(
+        "whipit.ui.gui.main_window.get_drives_with_hardware_ids",
+        lambda: [("/dev/sr0", "DRIVE_A"), ("/dev/sr1", "DRIVE_B")],
+    )
+
+    _ = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        p0 = win.drive_panels["/dev/sr0"]
+        p1 = win.drive_panels["/dev/sr1"]
+        for p, d_num in ((p0, 1), (p1, 2)):
+            p.session.artist = "Daddy Cool"
+            p.session.title = "Totally Cool"
+            p.session.disc_number = d_num
+            p.session.total_discs = 2
+            p.session.discogs_release_id = "111111"
+            p.session.is_disc_loaded = True
+
+        group_calls = 0
+        orig_group = MainWindow._group_multi_disc_panels
+
+        def spy_group(ready_panels):
+            nonlocal group_calls
+            group_calls += 1
+            return orig_group(ready_panels)
+
+        monkeypatch.setattr(MainWindow, "_group_multi_disc_panels", staticmethod(spy_group))
+
+        win._sync_multi_disc_release_overrides()
+        assert group_calls == 1
+
+        win._sync_multi_disc_release_overrides()
+        assert group_calls == 1
+
+        p1.session.discogs_release_id = "222222"
+        win._sync_multi_disc_release_overrides()
+        assert group_calls == 2
+    finally:
+        win.close()
+        win.deleteLater()
+
+
+def test_drive_panel_shows_amber_hardware_timeout_badge_without_unknown_chk() -> None:
+    """Hardware inspection timeouts show the barcode lookup prompt badge instead of uncataloged mode."""
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication
+
+    from whipit.ripping.identify import DiscInspectionResult
+
+    _ = QApplication.instance() or QApplication([])
+    panel = DrivePanel(device="/dev/sr2")
+    try:
+        res = DiscInspectionResult(
+            success=False,
+            tracks_count=12,
+            error_message="Timeout (120s) while inspecting disc in /dev/sr2.",
+            mb_unavailable=False,
+        )
+        panel._on_identify_finished(res, silent=True)
+
+        assert panel.unknown_chk.isChecked() is False
+        assert panel.uncataloged_badge.isHidden() is False
+        assert "Hardware Timeout" in panel.uncataloged_badge.text()
+        assert "Barcode Lookup" in panel.uncataloged_badge.text()
+        assert "Inspection Timeout" in panel.session.title
+        assert "Uncataloged" not in panel.session.title
+    finally:
+        panel.close()
+        panel.deleteLater()

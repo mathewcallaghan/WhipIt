@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QSize, Qt, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QImage, QMouseEvent, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QImage, QMouseEvent, QPainter, QPixmap, QWheelEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -22,7 +22,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -30,6 +29,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -98,6 +98,9 @@ from whipit.ui.gui.dialogs import (
 )
 from whipit.ui.gui.session import ActiveSession
 from whipit.ui.gui.styles import (
+    COLOR_ACCENT_AMBER,
+    COLOR_ACCENT_RED,
+    COLOR_TEXT_PRIMARY,
     LED_PILL_AMBER,
     LED_PILL_CYAN,
     LED_PILL_GREEN,
@@ -114,7 +117,6 @@ from whipit.ui.gui.styles import (
     STATUS_BADGE_NO_DRIVE,
     STYLE_COMPACT_BTN,
     STYLE_EXTERNAL_LINKS,
-    STYLE_HEADER_BTN,
     STYLE_HEADER_CYAN,
     STYLE_LABEL_MUTED_BOLD,
     STYLE_SUBTITLE_MUTED,
@@ -122,7 +124,7 @@ from whipit.ui.gui.styles import (
     VERIFICATION_BADGE_ERROR,
     VERIFICATION_BADGE_UNVERIFIED,
 )
-from whipit.ui.gui.widgets import SectorHealthHeatmap, TrackTableWidget
+from whipit.ui.gui.widgets import DrivePanelHeader, SectorHealthHeatmap, TrackTableWidget
 from whipit.ui.gui.worker import (
     BarcodeLookupWorker,
     CloseWorker,
@@ -247,6 +249,29 @@ def format_accuraterip_verdict(
     return "", "", ""
 
 
+_RE_AVG_SPEED_SUFFIX = re.compile(r"^(.*?)( \(Average speed:\s*[^)]+\))?$")
+
+
+def _format_completion_message(message: str) -> str:
+    """Formats verbose destination-path completion notices into concise UI status text."""
+    prefix_map = (
+        ("Partial archive rescued and committed to ", "✓ Partial Archive Rescued: "),
+        ("Archive committed to ", "✓ Rip Complete: "),
+    )
+    for prefix, ui_label in prefix_map:
+        if message.startswith(prefix):
+            remainder = message[len(prefix):].rstrip()
+            match = _RE_AVG_SPEED_SUFFIX.match(remainder)
+            if match:
+                raw_path = match.group(1).strip()
+                speed_suffix = match.group(2) or ""
+                if not raw_path:
+                    return message
+                folder_name = Path(raw_path.rstrip("/")).name or raw_path
+                return f"{ui_label}{folder_name}{speed_suffix}"
+    return message
+
+
 def _make_barcode_icon(color_hex: str = "#ECECF1") -> QIcon:
     pix = QPixmap(20, 14)
     pix.fill(Qt.GlobalColor.transparent)
@@ -258,12 +283,40 @@ def _make_barcode_icon(color_hex: str = "#ECECF1") -> QIcon:
     return QIcon(pix)
 
 
+def _make_calibrate_icon(color_hex: str = "#ECECF1") -> QIcon:
+    pix = QPixmap(16, 16)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = painter.pen()
+    pen.setColor(QColor(color_hex))
+    pen.setWidthF(1.4)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawEllipse(3, 3, 10, 10)
+    painter.drawLine(8, 1, 8, 4)
+    painter.drawLine(8, 12, 8, 15)
+    painter.drawLine(1, 8, 4, 8)
+    painter.drawLine(12, 8, 15, 8)
+    painter.setBrush(QColor(color_hex))
+    painter.drawEllipse(7, 7, 2, 2)
+    painter.end()
+    return QIcon(pix)
+
+
 def _get_override(name: str, fallback: Any) -> Any:
     try:
         import whipit.ui.gui.main_window as mw
         return getattr(mw, name, fallback)
     except Exception:
         return fallback
+
+
+class _NoWheelComboBox(QComboBox):
+    """Prevents accidental selection changes when scrolling the parent scroll area."""
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        event.ignore()
 
 
 class DrivePanel(QWidget):
@@ -476,7 +529,11 @@ class DrivePanel(QWidget):
         dev_short = Path(dev).name if dev else ""
         if dev:
             hw = get_drive_hardware_id(dev)
-            self.drive_info_lbl.setText(f"Drive: <b>{dev}</b> ({hw})")
+            esc_dev = html.escape(dev)
+            esc_hw = html.escape(hw)
+            self.drive_info_lbl.setText(
+                f"Drive: <font color='{COLOR_ACCENT_RED}'><b>{esc_dev}</b></font> ({esc_hw})"
+            )
             self.session.hardware_id = hw
             self.start_btn.setText(f"Start Rip ({dev_short})")
             self.start_btn.setToolTip(f"Start archival extraction for the disc in {dev} only")
@@ -503,11 +560,17 @@ class DrivePanel(QWidget):
         if offset is not None:
             self.offset_badge.setText(f"● Offset: {offset:+d}")
             self.offset_badge.setStyleSheet(LED_PILL_GREEN)
-            self.calibrate_btn.setText("Recalibrate")
+            self.calibrate_btn.setIcon(_make_calibrate_icon(COLOR_TEXT_PRIMARY))
+            self.calibrate_btn.setAccessibleName("Recalibrate Drive")
+            self.calibrate_btn.setToolTip(
+                f"Recalibrate optical drive read offset (current: {offset:+d})"
+            )
         else:
             self.offset_badge.setText("○ Offset: Not Configured")
             self.offset_badge.setStyleSheet(LED_PILL_MUTED)
-            self.calibrate_btn.setText("Calibrate Drive")
+            self.calibrate_btn.setIcon(_make_calibrate_icon(COLOR_ACCENT_AMBER))
+            self.calibrate_btn.setAccessibleName("Calibrate Drive")
+            self.calibrate_btn.setToolTip("Calibrate optical drive read offset")
 
     def _update_hardware_pills(self) -> None:
         dev = self.device_path
@@ -703,20 +766,11 @@ class DrivePanel(QWidget):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
 
-        # Drive Info Header & Hardware LED Pills
-        header_row = QHBoxLayout()
-        header_row.setSpacing(8)
-        self.drive_info_lbl = QLabel("Drive: Initializing...")
-        self.drive_info_lbl.setTextFormat(Qt.TextFormat.RichText)
-        header_row.addWidget(self.drive_info_lbl, stretch=1)
-
-        self.disc_status_badge = QLabel("Checking...")
-        self.disc_status_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.disc_status_badge.setFixedHeight(28)
-        self.disc_status_badge.setMinimumWidth(130)
-        self.disc_status_badge.setObjectName("statusBadge")
-        header_row.addWidget(self.disc_status_badge)
-        layout.addLayout(header_row)
+        # Hero Backdrop Banner (Hardware LEDs + Album Identity + Drive Info)
+        self.header_banner = DrivePanelHeader(self)
+        hero_layout = QVBoxLayout(self.header_banner)
+        hero_layout.setContentsMargins(14, 10, 14, 12)
+        hero_layout.setSpacing(8)
 
         hw_pills_row = QHBoxLayout()
         hw_pills_row.setSpacing(6)
@@ -753,6 +807,101 @@ class DrivePanel(QWidget):
         self.offset_badge.setObjectName("offsetBadge")
         hw_pills_row.addWidget(self.offset_badge)
 
+        hw_pills_row.addStretch(1)
+
+        self.disc_status_badge = QLabel("Checking...")
+        self.disc_status_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.disc_status_badge.setFixedHeight(28)
+        self.disc_status_badge.setMinimumWidth(130)
+        self.disc_status_badge.setObjectName("statusBadge")
+        hw_pills_row.addWidget(self.disc_status_badge)
+
+        self.calibrate_btn = QPushButton()
+        self.calibrate_btn.setObjectName("calibrateBtn")
+        self.calibrate_btn.setIcon(_make_calibrate_icon())
+        self.calibrate_btn.setIconSize(QSize(16, 16))
+        self.calibrate_btn.setFixedSize(28, 24)
+        self.calibrate_btn.setStyleSheet("padding: 0px;")
+        self.calibrate_btn.setAccessibleName("Calibrate Drive")
+        self.calibrate_btn.setToolTip("Calibrate optical drive read offset")
+        self.calibrate_btn.clicked.connect(self._on_calibrate_clicked)
+        hw_pills_row.addWidget(self.calibrate_btn)
+        hero_layout.addLayout(hw_pills_row)
+
+        hero_identity_row = QHBoxLayout()
+        hero_identity_row.setSpacing(16)
+
+        art_container = QWidget()
+        art_container.setFixedSize(140, 140)
+        art_container.setStyleSheet("background: transparent;")
+
+        art_stack_layout = QVBoxLayout(art_container)
+        art_stack_layout.setContentsMargins(0, 0, 0, 0)
+        art_stack_layout.setSpacing(0)
+
+        self.cover_art_label = QLabel(art_container)
+        self.cover_art_label.setFixedSize(140, 140)
+        self.cover_art_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cover_art_label.setObjectName("coverArtLabel")
+        self.cover_art_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cover_art_label.setToolTip("Click to select custom artwork, or right-click for options")
+        self.cover_art_label.mousePressEvent = self._on_cover_art_mouse_press
+        self._render_cover_art_placeholder()
+
+        overlay_bar = QHBoxLayout()
+        overlay_bar.setContentsMargins(6, 6, 6, 6)
+        overlay_bar.setSpacing(4)
+        overlay_bar.addStretch(1)
+
+        self.change_art_btn = QPushButton("📷", art_container)
+        self.change_art_btn.setObjectName("coverOverlayBtn")
+        self.change_art_btn.setFixedHeight(24)
+        self.change_art_btn.setToolTip("Select custom cover art file")
+        self.change_art_btn.clicked.connect(self._choose_custom_art)
+        self.change_art_btn.raise_()
+        overlay_bar.addWidget(self.change_art_btn)
+
+        self.reset_art_btn = QPushButton("✕", art_container)
+        self.reset_art_btn.setObjectName("coverOverlayBtn")
+        self.reset_art_btn.setFixedSize(24, 24)
+        self.reset_art_btn.setToolTip("Reset to original Cover Art Archive image")
+        self.reset_art_btn.setVisible(False)
+        self.reset_art_btn.clicked.connect(self._reset_cover_art)
+        self.reset_art_btn.raise_()
+        overlay_bar.addWidget(self.reset_art_btn)
+
+        art_stack_layout.addStretch(1)
+        art_stack_layout.addLayout(overlay_bar)
+        hero_identity_row.addWidget(art_container, 0, Qt.AlignmentFlag.AlignTop)
+
+        hero_meta_layout = QVBoxLayout()
+        hero_meta_layout.setContentsMargins(0, 2, 0, 0)
+        hero_meta_layout.setSpacing(6)
+
+        self.album_title_lbl = QLabel("Ready to rip Audio CD")
+        self.album_title_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.album_title_lbl.setWordWrap(True)
+        self.album_title_lbl.setStyleSheet("background: transparent; color: #FFFFFF;")
+        title_font = QFont()
+        title_font.setPointSize(14)
+        title_font.setBold(True)
+        self.album_title_lbl.setFont(title_font)
+        hero_meta_layout.addWidget(self.album_title_lbl)
+
+        self.media_spec_lbl = QLabel("○ Standby · 16-bit / 44.1 kHz · FLAC + Opus 192k")
+        spec_font = QFont("Monospace")
+        spec_font.setStyleHint(QFont.StyleHint.TypeWriter)
+        spec_font.setPointSize(8)
+        self.media_spec_lbl.setFont(spec_font)
+        self.media_spec_lbl.setFixedHeight(22)
+        self.media_spec_lbl.setObjectName("mediaSpecBadge")
+        self.media_spec_lbl.setStyleSheet(LED_PILL_MUTED)
+
+        spec_badges_row = QHBoxLayout()
+        spec_badges_row.setContentsMargins(0, 0, 0, 0)
+        spec_badges_row.setSpacing(6)
+        spec_badges_row.addWidget(self.media_spec_lbl)
+
         self.uncataloged_badge = QLabel("ℹ Uncatalogued CD")
         self.uncataloged_badge.setObjectName("uncatalogedBadge")
         self.uncataloged_badge.setFont(pill_font)
@@ -764,7 +913,7 @@ class DrivePanel(QWidget):
             "Ripping will proceed with generic or custom metadata tags."
         )
         self.uncataloged_badge.setVisible(False)
-        hw_pills_row.addWidget(self.uncataloged_badge)
+        spec_badges_row.addWidget(self.uncataloged_badge)
 
         self.protected_badge = QLabel("🛡️ Copy-Protected CD")
         self.protected_badge.setObjectName("protectedBadge")
@@ -777,7 +926,7 @@ class DrivePanel(QWidget):
             "Safe Extraction Mode (4x speed limit + USB-safe drive cache) is recommended."
         )
         self.protected_badge.setVisible(False)
-        hw_pills_row.addWidget(self.protected_badge)
+        spec_badges_row.addWidget(self.protected_badge)
 
         self.pre_emphasis_badge = QLabel("⚡ Pre-Emphasis")
         self.pre_emphasis_badge.setObjectName("preEmphasisBadge")
@@ -786,22 +935,64 @@ class DrivePanel(QWidget):
         self.pre_emphasis_badge.setFixedHeight(22)
         self.pre_emphasis_badge.setStyleSheet(LED_PILL_AMBER)
         self.pre_emphasis_badge.setVisible(False)
-        hw_pills_row.addWidget(self.pre_emphasis_badge)
+        spec_badges_row.addWidget(self.pre_emphasis_badge)
 
-        hw_pills_row.addStretch(1)
+        spec_badges_row.addStretch(1)
+        hero_meta_layout.addLayout(spec_badges_row)
 
-        self.calibrate_btn = QPushButton("Calibrate Drive")
-        self.calibrate_btn.setFixedHeight(24)
-        self.calibrate_btn.setStyleSheet(STYLE_HEADER_BTN)
-        self.calibrate_btn.clicked.connect(self._on_calibrate_clicked)
-        hw_pills_row.addWidget(self.calibrate_btn)
-        layout.addLayout(hw_pills_row)
+        self.verification_lbl = QLabel("")
+        self.verification_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.verification_lbl.setWordWrap(False)
+        self.verification_lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.verification_lbl.setVisible(False)
+        hero_meta_layout.addWidget(self.verification_lbl, 0, Qt.AlignmentFlag.AlignLeft)
 
-        # Pipeline Badges Frame
+        self.release_combo_row = QWidget()
+        self.release_combo_row.setStyleSheet("background: transparent;")
+        rel_layout = QHBoxLayout(self.release_combo_row)
+        rel_layout.setContentsMargins(0, 0, 0, 0)
+        rel_layout.setSpacing(6)
+        rel_lbl = QLabel("Select Pressing:")
+        rel_lbl.setStyleSheet(f"{STYLE_LABEL_MUTED_BOLD} background: transparent;")
+        rel_layout.addWidget(rel_lbl)
+        self.release_combo = _NoWheelComboBox()
+        self.release_combo.setMaximumWidth(520)
+        self.release_combo.currentIndexChanged.connect(self._on_release_combo_changed)
+        rel_layout.addWidget(self.release_combo, stretch=1)
+        rel_layout.addStretch(1)
+        hero_meta_layout.addWidget(self.release_combo_row)
+        self.release_combo_row.setVisible(False)
+
+        self.phase_detail_lbl = QLabel("Insert an Audio CD and click Identify Disc or Start Rip.")
+        self.phase_detail_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.phase_detail_lbl.setWordWrap(True)
+        self.phase_detail_lbl.setStyleSheet("background: transparent; color: #D4D4DC;")
+        hero_meta_layout.addWidget(self.phase_detail_lbl)
+
+        self.external_links_lbl = QLabel("")
+        self.external_links_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.external_links_lbl.setOpenExternalLinks(False)
+        self.external_links_lbl.setWordWrap(True)
+        self.external_links_lbl.linkActivated.connect(self._on_external_link_clicked)
+        self.external_links_lbl.setStyleSheet(f"{STYLE_EXTERNAL_LINKS} background: transparent;")
+        self.external_links_lbl.setVisible(False)
+        hero_meta_layout.addWidget(self.external_links_lbl)
+
+        self.drive_info_lbl = QLabel("Drive: Initializing...")
+        self.drive_info_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.drive_info_lbl.setStyleSheet("background: transparent; color: #ECECF1; font-size: 11px;")
+        hero_meta_layout.addWidget(self.drive_info_lbl)
+
+        hero_meta_layout.addStretch(1)
+        hero_identity_row.addLayout(hero_meta_layout, stretch=1)
+        hero_layout.addLayout(hero_identity_row)
+        layout.addWidget(self.header_banner)
+
+        # Pipeline Badges Row
         pipeline_frame = QFrame()
         pipeline_frame.setObjectName("pipelineFrame")
         pipeline_layout = QHBoxLayout(pipeline_frame)
-        pipeline_layout.setContentsMargins(10, 6, 10, 6)
+        pipeline_layout.setContentsMargins(0, 0, 0, 0)
         pipeline_layout.setSpacing(8)
 
         for key, label_text, _ in PIPELINE_STEPS:
@@ -813,7 +1004,141 @@ class DrivePanel(QWidget):
             pipeline_layout.addWidget(badge, stretch=1)
         layout.addWidget(pipeline_frame)
 
-        # Ripping Overrides (concise labels; full explanations in hover tooltips)
+        # Extraction & Encoding Telemetry HUD (above the fold)
+        self.progress_group = QWidget()
+        self.progress_group.setObjectName("progressGroup")
+        prog_group_layout = QVBoxLayout(self.progress_group)
+        prog_group_layout.setContentsMargins(0, 0, 0, 0)
+        prog_group_layout.setSpacing(6)
+
+        form_prog = QFormLayout()
+        form_prog.setContentsMargins(0, 0, 0, 0)
+        form_prog.setSpacing(6)
+
+        ext_container = QWidget()
+        ext_layout = QVBoxLayout(ext_container)
+        ext_layout.setContentsMargins(0, 0, 0, 0)
+        ext_layout.setSpacing(4)
+
+        self.hud_stats_lbl = QLabel("Speed: --  |  Throughput: --  |  Retries: 0  |  Stalls: 0")
+        hud_font = QFont("Monospace")
+        hud_font.setStyleHint(QFont.StyleHint.TypeWriter)
+        hud_font.setPointSize(8)
+        self.hud_stats_lbl.setFont(hud_font)
+        self.hud_stats_lbl.setStyleSheet(STYLE_SUBTITLE_MUTED)
+        ext_layout.addWidget(self.hud_stats_lbl)
+
+        self.sector_heatmap = SectorHealthHeatmap(self)
+        ext_layout.addWidget(self.sector_heatmap)
+
+        self.rip_progress_bar = QProgressBar()
+        self.rip_progress_bar.setRange(0, 100)
+        self.rip_progress_bar.setValue(0)
+        self.rip_progress_bar.setFixedHeight(22)
+        self.rip_progress_bar.setFormat("Idle")
+        ext_layout.addWidget(self.rip_progress_bar)
+        form_prog.addRow("CD Extraction:", ext_container)
+
+        self.opus_progress_bar = QProgressBar()
+        self.opus_progress_bar.setRange(0, 100)
+        self.opus_progress_bar.setValue(0)
+        self.opus_progress_bar.setFixedHeight(22)
+        self.opus_progress_bar.setFormat("Waiting...")
+        opus_rate = getattr(self.prefs, "opus_bitrate", 192)
+        self.opus_progress_label_text = f"Opus {opus_rate}k Mirror:"
+        self.opus_progress_lbl = QLabel(self.opus_progress_label_text)
+        form_prog.addRow(self.opus_progress_lbl, self.opus_progress_bar)
+
+        prog_group_layout.addLayout(form_prog)
+        layout.addWidget(self.progress_group)
+
+        # Track Listing Section (borderless container)
+        album_group = QWidget()
+        album_group.setObjectName("albumTracksGroup")
+        album_layout = QVBoxLayout(album_group)
+        album_layout.setContentsMargins(0, 0, 0, 0)
+        album_layout.setSpacing(6)
+
+        right_card = QWidget()
+        right_layout = QVBoxLayout(right_card)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(4)
+
+        table_header = QHBoxLayout()
+        self.tracklist_header_lbl = QLabel("Track Listing")
+        self.tracklist_header_lbl.setStyleSheet(STYLE_HEADER_CYAN)
+        table_header.addWidget(self.tracklist_header_lbl)
+        table_header.addStretch()
+
+        self.lookup_barcode_btn = QPushButton()
+        self.lookup_barcode_btn.setObjectName("lookupBarcodeBtn")
+        self.lookup_barcode_btn.setIcon(_make_barcode_icon())
+        self.lookup_barcode_btn.setIconSize(QSize(20, 14))
+        self.lookup_barcode_btn.setFixedSize(32, 26)
+        self.lookup_barcode_btn.setAccessibleName("Lookup Barcode")
+        self.lookup_barcode_btn.setToolTip(
+            "Look up album metadata by cover barcode (UPC/EAN) or catalog number"
+        )
+        self.lookup_barcode_btn.clicked.connect(self._open_barcode_lookup_dialog)
+        table_header.addWidget(self.lookup_barcode_btn)
+
+        self.edit_meta_btn = QPushButton("✏️")
+        self.edit_meta_btn.setFixedHeight(26)
+        self.edit_meta_btn.setStyleSheet(STYLE_COMPACT_BTN)
+        self.edit_meta_btn.clicked.connect(self._open_edit_metadata_dialog)
+        table_header.addWidget(self.edit_meta_btn)
+        right_layout.addLayout(table_header)
+
+        self.track_table = TrackTableWidget(self)
+        right_layout.addWidget(self.track_table, stretch=1)
+
+        self.track_placeholder = QLabel(
+            "No tracklist loaded.\n\nInsert an Audio CD and click 'Identify Disc' or 'Start Rip' to preview tracks."
+        )
+        self.track_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.track_placeholder.setWordWrap(True)
+        self.track_placeholder.setObjectName("trackPlaceholder")
+        self.track_placeholder.setMinimumHeight(160)
+        right_layout.addWidget(self.track_placeholder, stretch=1)
+
+        self.track_table.setVisible(False)
+        self.track_placeholder.setVisible(True)
+
+        album_layout.addWidget(right_card, stretch=1)
+        layout.addWidget(album_group, stretch=1)
+
+        # Action Controls Row (Directly beneath track listing)
+        controls_row = QHBoxLayout()
+        controls_row.setContentsMargins(0, 2, 0, 4)
+        controls_row.setSpacing(8)
+
+        self.identify_btn = QPushButton("Identify Disc")
+        self.identify_btn.setMinimumHeight(34)
+        self.identify_btn.clicked.connect(lambda: self.identify_disc(silent=False))
+        controls_row.addWidget(self.identify_btn, stretch=1)
+
+        self.start_btn = QPushButton("Start Rip")
+        self.start_btn.setObjectName("primaryButton")
+        self.start_btn.setMinimumHeight(34)
+        self.start_btn.setEnabled(False)
+        self.start_btn.clicked.connect(self.start_rip)
+        controls_row.addWidget(self.start_btn, stretch=2)
+
+        self.eject_btn = QPushButton("⏏ Eject Drive")
+        self.eject_btn.setMinimumHeight(34)
+        self.eject_btn.clicked.connect(self.toggle_eject_close)
+        controls_row.addWidget(self.eject_btn, stretch=1)
+
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setObjectName("dangerButton")
+        self.cancel_btn.setMinimumHeight(34)
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.cancel_rip)
+        controls_row.addWidget(self.cancel_btn, stretch=1)
+
+        layout.addLayout(controls_row)
+
+        # Ripping Overrides (Session options strip at bottom)
         chk_row = QHBoxLayout()
         chk_row.setSpacing(10)
         opts_lbl = QLabel("Ripping Overrides:")
@@ -864,239 +1189,6 @@ class DrivePanel(QWidget):
         chk_row.addWidget(self.overwrite_chk)
         chk_row.addStretch(1)
         layout.addLayout(chk_row)
-
-        # Album Box
-        album_group = QGroupBox("Album")
-        album_layout = QVBoxLayout(album_group)
-        album_layout.setContentsMargins(12, 10, 12, 10)
-        album_layout.setSpacing(8)
-
-        columns_layout = QHBoxLayout()
-        columns_layout.setSpacing(14)
-
-        # Left Column: Cover Art & Metadata
-        left_card = QWidget()
-        left_card.setMinimumWidth(260)
-        left_card.setMaximumWidth(320)
-        left_layout = QVBoxLayout(left_card)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(6)
-
-        art_container = QWidget()
-        art_container.setFixedSize(140, 140)
-
-        art_stack_layout = QVBoxLayout(art_container)
-        art_stack_layout.setContentsMargins(0, 0, 0, 0)
-        art_stack_layout.setSpacing(0)
-
-        self.cover_art_label = QLabel(art_container)
-        self.cover_art_label.setFixedSize(140, 140)
-        self.cover_art_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_art_label.setObjectName("coverArtLabel")
-        self.cover_art_label.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cover_art_label.setToolTip("Click to select custom artwork, or right-click for options")
-        self.cover_art_label.mousePressEvent = self._on_cover_art_mouse_press
-        self._render_cover_art_placeholder()
-
-        overlay_bar = QHBoxLayout()
-        overlay_bar.setContentsMargins(6, 6, 6, 6)
-        overlay_bar.setSpacing(4)
-        overlay_bar.addStretch(1)
-
-        self.change_art_btn = QPushButton("📷 Change", art_container)
-        self.change_art_btn.setObjectName("coverOverlayBtn")
-        self.change_art_btn.setFixedHeight(24)
-        self.change_art_btn.setToolTip("Select custom cover art file")
-        self.change_art_btn.clicked.connect(self._choose_custom_art)
-        self.change_art_btn.raise_()
-        overlay_bar.addWidget(self.change_art_btn)
-
-        self.reset_art_btn = QPushButton("✕", art_container)
-        self.reset_art_btn.setObjectName("coverOverlayBtn")
-        self.reset_art_btn.setFixedSize(24, 24)
-        self.reset_art_btn.setToolTip("Reset to original Cover Art Archive image")
-        self.reset_art_btn.setVisible(False)
-        self.reset_art_btn.clicked.connect(self._reset_cover_art)
-        self.reset_art_btn.raise_()
-        overlay_bar.addWidget(self.reset_art_btn)
-
-        art_stack_layout.addStretch(1)
-        art_stack_layout.addLayout(overlay_bar)
-        left_layout.addWidget(art_container, 0, Qt.AlignmentFlag.AlignHCenter)
-
-        self.album_title_lbl = QLabel("Ready to rip Audio CD")
-        self.album_title_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        self.album_title_lbl.setWordWrap(True)
-        title_font = QFont()
-        title_font.setPointSize(11)
-        title_font.setBold(True)
-        self.album_title_lbl.setFont(title_font)
-        left_layout.addWidget(self.album_title_lbl)
-
-        self.verification_lbl = QLabel("")
-        self.verification_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        self.verification_lbl.setWordWrap(True)
-        self.verification_lbl.setVisible(False)
-        left_layout.addWidget(self.verification_lbl)
-
-        self.release_combo_row = QWidget()
-        rel_layout = QVBoxLayout(self.release_combo_row)
-        rel_layout.setContentsMargins(0, 0, 0, 0)
-        rel_layout.setSpacing(2)
-        rel_lbl = QLabel("Select Pressing:")
-        rel_lbl.setStyleSheet(STYLE_LABEL_MUTED_BOLD)
-        rel_layout.addWidget(rel_lbl)
-        self.release_combo = QComboBox()
-        self.release_combo.currentIndexChanged.connect(self._on_release_combo_changed)
-        rel_layout.addWidget(self.release_combo)
-        left_layout.addWidget(self.release_combo_row)
-        self.release_combo_row.setVisible(False)
-
-        self.phase_detail_lbl = QLabel("Insert an Audio CD and click Identify Disc or Start Rip.")
-        self.phase_detail_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        self.phase_detail_lbl.setWordWrap(True)
-        left_layout.addWidget(self.phase_detail_lbl)
-        left_layout.addStretch(1)
-
-        columns_layout.addWidget(left_card)
-
-        # Right Column: Track Listing
-        right_card = QWidget()
-        right_layout = QVBoxLayout(right_card)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(4)
-
-        table_header = QHBoxLayout()
-        self.tracklist_header_lbl = QLabel("Track Listing")
-        self.tracklist_header_lbl.setStyleSheet(STYLE_HEADER_CYAN)
-        table_header.addWidget(self.tracklist_header_lbl)
-        table_header.addStretch()
-
-        self.lookup_barcode_btn = QPushButton()
-        self.lookup_barcode_btn.setObjectName("lookupBarcodeBtn")
-        self.lookup_barcode_btn.setIcon(_make_barcode_icon())
-        self.lookup_barcode_btn.setIconSize(QSize(20, 14))
-        self.lookup_barcode_btn.setFixedSize(32, 26)
-        self.lookup_barcode_btn.setAccessibleName("Lookup Barcode")
-        self.lookup_barcode_btn.setToolTip(
-            "Look up album metadata by cover barcode (UPC/EAN) or catalog number"
-        )
-        self.lookup_barcode_btn.clicked.connect(self._open_barcode_lookup_dialog)
-        table_header.addWidget(self.lookup_barcode_btn)
-
-        self.edit_meta_btn = QPushButton("✏️")
-        self.edit_meta_btn.setFixedHeight(26)
-        self.edit_meta_btn.setStyleSheet(STYLE_COMPACT_BTN)
-        self.edit_meta_btn.clicked.connect(self._open_edit_metadata_dialog)
-        table_header.addWidget(self.edit_meta_btn)
-        right_layout.addLayout(table_header)
-
-        self.track_table = TrackTableWidget(self)
-        right_layout.addWidget(self.track_table, stretch=1)
-
-        self.track_placeholder = QLabel(
-            "No tracklist loaded.\n\nInsert an Audio CD and click 'Identify Disc' or 'Start Rip' to preview tracks."
-        )
-        self.track_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.track_placeholder.setWordWrap(True)
-        self.track_placeholder.setObjectName("trackPlaceholder")
-        self.track_placeholder.setMinimumHeight(160)
-        right_layout.addWidget(self.track_placeholder, stretch=1)
-
-        self.track_table.setVisible(False)
-        self.track_placeholder.setVisible(True)
-
-        columns_layout.addWidget(right_card, stretch=1)
-        album_layout.addLayout(columns_layout, stretch=1)
-
-        self.external_links_lbl = QLabel("")
-        self.external_links_lbl.setTextFormat(Qt.TextFormat.RichText)
-        self.external_links_lbl.setOpenExternalLinks(False)
-        self.external_links_lbl.setWordWrap(True)
-        self.external_links_lbl.linkActivated.connect(self._on_external_link_clicked)
-        self.external_links_lbl.setStyleSheet(STYLE_EXTERNAL_LINKS)
-        self.external_links_lbl.setVisible(False)
-        album_layout.addWidget(self.external_links_lbl)
-
-        self.media_spec_lbl = QLabel("○ Standby · 16-bit / 44.1 kHz · FLAC + Opus 192k")
-        spec_font = QFont("Monospace")
-        spec_font.setStyleHint(QFont.StyleHint.TypeWriter)
-        spec_font.setPointSize(8)
-        self.media_spec_lbl.setFont(spec_font)
-        self.media_spec_lbl.setFixedHeight(22)
-        self.media_spec_lbl.setObjectName("mediaSpecBadge")
-        self.media_spec_lbl.setStyleSheet(LED_PILL_MUTED)
-        album_layout.addWidget(self.media_spec_lbl)
-
-        form_prog = QFormLayout()
-        form_prog.setContentsMargins(0, 4, 0, 0)
-        form_prog.setSpacing(6)
-
-        ext_container = QWidget()
-        ext_layout = QVBoxLayout(ext_container)
-        ext_layout.setContentsMargins(0, 0, 0, 0)
-        ext_layout.setSpacing(4)
-
-        self.hud_stats_lbl = QLabel("Speed: --  |  Throughput: --  |  Retries: 0  |  Stalls: 0")
-        hud_font = QFont("Monospace")
-        hud_font.setStyleHint(QFont.StyleHint.TypeWriter)
-        hud_font.setPointSize(8)
-        self.hud_stats_lbl.setFont(hud_font)
-        self.hud_stats_lbl.setStyleSheet(STYLE_SUBTITLE_MUTED)
-        ext_layout.addWidget(self.hud_stats_lbl)
-
-        self.sector_heatmap = SectorHealthHeatmap(self)
-        ext_layout.addWidget(self.sector_heatmap)
-
-        self.rip_progress_bar = QProgressBar()
-        self.rip_progress_bar.setRange(0, 100)
-        self.rip_progress_bar.setValue(0)
-        self.rip_progress_bar.setFormat("Idle")
-        ext_layout.addWidget(self.rip_progress_bar)
-        form_prog.addRow("CD Extraction:", ext_container)
-
-        self.opus_progress_bar = QProgressBar()
-        self.opus_progress_bar.setRange(0, 100)
-        self.opus_progress_bar.setValue(0)
-        # Action Controls Row (Anchored prominently inside Album layout)
-        controls_row = QHBoxLayout()
-        controls_row.setContentsMargins(0, 2, 0, 4)
-        controls_row.setSpacing(8)
-
-        self.identify_btn = QPushButton("Identify Disc")
-        self.identify_btn.setMinimumHeight(34)
-        self.identify_btn.clicked.connect(lambda: self.identify_disc(silent=False))
-        controls_row.addWidget(self.identify_btn, stretch=1)
-
-        self.start_btn = QPushButton("Start Rip")
-        self.start_btn.setObjectName("primaryButton")
-        self.start_btn.setMinimumHeight(34)
-        self.start_btn.setEnabled(False)
-        self.start_btn.clicked.connect(self.start_rip)
-        controls_row.addWidget(self.start_btn, stretch=2)
-
-        self.eject_btn = QPushButton("⏏ Eject Drive")
-        self.eject_btn.setMinimumHeight(34)
-        self.eject_btn.clicked.connect(self.toggle_eject_close)
-        controls_row.addWidget(self.eject_btn, stretch=1)
-
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setObjectName("dangerButton")
-        self.cancel_btn.setMinimumHeight(34)
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self.cancel_rip)
-        controls_row.addWidget(self.cancel_btn, stretch=1)
-
-        album_layout.addLayout(controls_row)
-
-        self.opus_progress_bar.setFormat("Waiting...")
-        opus_rate = getattr(self.prefs, "opus_bitrate", 192)
-        self.opus_progress_label_text = f"Opus {opus_rate}k Mirror:"
-        self.opus_progress_lbl = QLabel(self.opus_progress_label_text)
-        form_prog.addRow(self.opus_progress_lbl, self.opus_progress_bar)
-        album_layout.addLayout(form_prog)
-
-        layout.addWidget(album_group)
 
     def _connect_signals(self) -> None:
         sig = self.adapter.signaler
@@ -1239,6 +1331,7 @@ class DrivePanel(QWidget):
         self.opus_progress_bar.setValue(0)
         self.opus_progress_bar.setFormat("Waiting..." if self.prefs.generate_opus else "Disabled in Preferences")
         self.phase_detail_lbl.setText("Insert an Audio CD and click Identify Disc or Start Rip.")
+        self.phase_detail_lbl.setToolTip("")
         self.disc_status_badge.setText("Tray Empty")
         self.disc_status_badge.setStyleSheet(STATUS_BADGE_EMPTY)
         self._update_media_spec_strip()
@@ -1285,11 +1378,13 @@ class DrivePanel(QWidget):
         self.verification_lbl.setVisible(False)
         if self.session.art_path and self.session.art_path.exists():
             self._render_cover_art(self.session.art_path)
+            self.header_banner.set_backdrop_art(self.session.art_path)
             self.reset_art_btn.setVisible(
                 self.session.art_is_user_selected and bool(self.session.downloaded_art_path)
             )
         else:
             self._render_cover_art_placeholder()
+            self.header_banner.set_backdrop_art(None)
             self.reset_art_btn.setVisible(False)
 
         if not self.session.mbid and self.session.artist != "Unknown Artist":
@@ -1383,6 +1478,7 @@ class DrivePanel(QWidget):
             return
         self.session.set_downloaded_art(art_path)
         self._render_cover_art(art_path)
+        self.header_banner.set_backdrop_art(art_path)
         self.adapter.set_cover_art(art_path)
         self.reset_art_btn.setVisible(False)
         self.phase_detail_lbl.setText(f"✓ Inherited cover art from {from_desc}.")
@@ -1454,6 +1550,7 @@ class DrivePanel(QWidget):
         self.session.set_downloaded_art(path)
         if not self.session.art_is_user_selected:
             self._render_cover_art(path)
+            self.header_banner.set_backdrop_art(path)
             self.adapter.set_cover_art(path)
             self.log_emitted.emit(f"[{self.device_path or 'Drive'}] Cover Art Archive thumbnail loaded ({path.name})")
             win = self.window()
@@ -1467,6 +1564,7 @@ class DrivePanel(QWidget):
             self.session.clear_art()
             self.adapter.set_cover_art(None)
             self.reset_art_btn.setVisible(False)
+            self.header_banner.set_backdrop_art(None)
             self._render_cover_art_placeholder("No Cover Art\nin Archive\n\nClick to add")
             self.log_emitted.emit(f"[{self.device_path or 'Drive'}] No cover art found in Cover Art Archive for release {mbid}")
 
@@ -1493,6 +1591,7 @@ class DrivePanel(QWidget):
         self.session.set_user_art(target_path)
         self._art_chosen_since_commit = True
         self._render_cover_art(target_path)
+        self.header_banner.set_backdrop_art(target_path)
         self.adapter.set_cover_art(target_path)
         self.reset_art_btn.setVisible(bool(self.session.downloaded_art_path))
         self.log_emitted.emit(f"[{self.device_path or 'Drive'}] Cover art set to: {display_name}")
@@ -1609,6 +1708,7 @@ class DrivePanel(QWidget):
             self.session.reset_art_to_original()
             if self.session.art_path:
                 self._render_cover_art(self.session.art_path)
+                self.header_banner.set_backdrop_art(self.session.art_path)
                 self.adapter.set_cover_art(self.session.art_path)
             self.reset_art_btn.setVisible(False)
             self.phase_detail_lbl.setText("✓ Restored Cover Art Archive image.")
@@ -1616,6 +1716,7 @@ class DrivePanel(QWidget):
             self.session.art_is_user_selected = False
             self.session.clear_art()
             self._render_cover_art_placeholder()
+            self.header_banner.set_backdrop_art(None)
             self.adapter.set_cover_art(None)
             self.reset_art_btn.setVisible(False)
 
@@ -2140,7 +2241,9 @@ class DrivePanel(QWidget):
         if clear_user_art or not self.session.art_is_user_selected:
             self.adapter.set_cover_art(None)
             self.reset_art_btn.setVisible(False)
+            self.header_banner.set_backdrop_art(None)
             self._render_cover_art_placeholder()
+        self.phase_detail_lbl.setToolTip("")
 
     def identify_disc(self, silent: bool = False) -> None:
         if (self.worker and self.worker.isRunning()) or (self.identify_worker and self.identify_worker.isRunning()):
@@ -2168,6 +2271,7 @@ class DrivePanel(QWidget):
         self.rip_progress_bar.setRange(0, 0)
         self.rip_progress_bar.setFormat("Reading Table of Contents & querying metadata providers...")
         self.phase_detail_lbl.setText(f"Inspecting Table of Contents on {dev}...")
+        self.phase_detail_lbl.setToolTip("")
 
         WorkerClass = _get_override("IdentifyWorker", IdentifyWorker)
         self.identify_worker = WorkerClass(dev, parent=None)
@@ -2378,11 +2482,14 @@ class DrivePanel(QWidget):
             self.status_changed.emit(self.device_path or "", "Audio CD")
             self._set_pipeline_step("DISC_DETECTED")
             self._update_links_display()
+            if not self.session.art_is_user_selected:
+                self.header_banner.set_backdrop_art(None)
             self._render_cover_art_placeholder("No Cover Art\n\nClick to add")
             err = result.error_message or "Could not retrieve disc metadata from any configured provider."
             is_mb_down = bool(getattr(result, "mb_unavailable", False))
             err_low = err.lower()
-            is_uncataloged = (not is_mb_down) and (
+            is_timeout = (not is_mb_down) and ("timeout" in err_low or "timed out" in err_low)
+            is_uncataloged = (not is_mb_down) and (not is_timeout) and (
                 bool(result.mb_lookup_url)
                 or any(
                     k in err_low
@@ -2408,6 +2515,20 @@ class DrivePanel(QWidget):
                 self.phase_detail_lbl.setText(
                     "⚠ MusicBrainz is currently down or unreachable. Please try Identify Disc again later, "
                     "or click Edit Info to enter metadata manually."
+                )
+            elif is_timeout:
+                self.unknown_chk.setChecked(False)
+                self.uncataloged_badge.setText("⚠ Hardware Timeout — Use Barcode Lookup")
+                self.uncataloged_badge.setStyleSheet(LED_PILL_AMBER)
+                self.uncataloged_badge.setToolTip(
+                    "Optical drive inspection timed out before a disc Table of Contents could be read.\n"
+                    "Click the Barcode Lookup button to match this disc by UPC/EAN or catalog number, "
+                    "or retry 'Identify Disc'."
+                )
+                self.uncataloged_badge.setVisible(True)
+                self.phase_detail_lbl.setText(
+                    "⚠ Optical drive inspection timed out. Use Barcode Lookup to identify this disc, "
+                    "or click Identify Disc to retry."
                 )
             elif is_uncataloged:
                 self.unknown_chk.setChecked(True)
@@ -2506,6 +2627,7 @@ class DrivePanel(QWidget):
         self.is_extracting_audio = True
         self._rip_start_time = time.monotonic()
         self.phase_detail_lbl.setText(f"Starting extraction on {dev}...")
+        self.phase_detail_lbl.setToolTip("")
         self.status_changed.emit(self.device_path or "", "Ripping")
 
         has_custom = bool(
@@ -2777,6 +2899,7 @@ class DrivePanel(QWidget):
         self.cancel_btn.setEnabled(running)
         self.lookup_barcode_btn.setEnabled(not running)
         self.edit_meta_btn.setEnabled(not running)
+        self.release_combo.setEnabled(not running)
         if running and not (_is_worker_running(self.worker) and not self.is_extracting_audio):
             self.eject_btn.setEnabled(False)
         else:
@@ -3462,11 +3585,14 @@ class DrivePanel(QWidget):
                     self.status_changed.emit(self.device_path or "", tag)
             else:
                 self.status_changed.emit(self.device_path or "", "Committed")
-            self.phase_detail_lbl.setText(message)
+            formatted_msg = _format_completion_message(message)
+            self.phase_detail_lbl.setText(formatted_msg)
+            self.phase_detail_lbl.setToolTip(message if formatted_msg != message else "")
         else:
             self.transition_to(DriveState.ERROR)
             self.rip_progress_bar.setFormat("Stopped")
             self.phase_detail_lbl.setText(message)
+            self.phase_detail_lbl.setToolTip("")
             self.status_changed.emit(self.device_path or "", "Stopped")
         self._current_speed_x = None
         self._speed_sample_time = 0.0
@@ -3477,6 +3603,14 @@ class DrivePanel(QWidget):
         self._update_hardware_pills()
 
     def _on_release_combo_changed(self, idx: int) -> None:
+        from whipit.ui.gui.main_window import _is_worker_running
+
+        if (
+            _is_worker_running(self.worker)
+            or _is_worker_running(self.identify_worker)
+            or _is_worker_running(self.calibrate_worker)
+        ):
+            return
         if not self.session.matching_releases or idx < 0 or idx >= len(self.session.matching_releases):
             return
         rel = self.session.matching_releases[idx]

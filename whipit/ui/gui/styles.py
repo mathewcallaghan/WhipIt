@@ -161,9 +161,8 @@ def get_application_stylesheet() -> str:
         color: #FFFFFF;
     }
     QFrame#pipelineFrame {
-        background-color: #18181C;
-        border: 1px solid #33333C;
-        border-radius: 6px;
+        background-color: transparent;
+        border: none;
     }
     QGroupBox {
         background-color: #222228;

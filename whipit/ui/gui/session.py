@@ -110,8 +110,13 @@ class ActiveSession:
                 self.year = self.matching_releases[0].year
         else:
             self.artist = "Unknown Artist"
-            if getattr(result, "mb_unavailable", False):
+            err_low = (getattr(result, "error_message", None) or "").lower()
+            is_mb_down = bool(getattr(result, "mb_unavailable", False))
+            is_timeout = (not is_mb_down) and ("timeout" in err_low or "timed out" in err_low)
+            if is_mb_down:
                 self.title = f"Audio CD ({result.tracks_count or '?'} Tracks) — MusicBrainz Unavailable"
+            elif is_timeout:
+                self.title = f"Audio CD ({result.tracks_count or '?'} Tracks) — Inspection Timeout"
             else:
                 self.title = f"Uncataloged Audio CD ({result.tracks_count or '?'} Tracks)"
             self.mbid = None

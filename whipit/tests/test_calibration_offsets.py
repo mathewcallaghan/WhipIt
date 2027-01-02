@@ -290,12 +290,14 @@ def test_drive_panel_offset_badge_display(monkeypatch):
     monkeypatch.setattr("whipit.ui.gui.drive_panel.get_stored_drive_offset", lambda dev: None)
     panel = DrivePanel(device="/dev/sr0")
     assert "Not Configured" in panel.offset_badge.text()
-    assert "Calibrate Drive" in panel.calibrate_btn.text()
+    assert "Calibrate Drive" in panel.calibrate_btn.accessibleName()
+    assert not panel.calibrate_btn.icon().isNull()
 
     monkeypatch.setattr("whipit.ui.gui.drive_panel.get_stored_drive_offset", lambda dev: 6)
     panel._update_offset_display()
     assert "+6" in panel.offset_badge.text()
-    assert "Recalibrate" in panel.calibrate_btn.text()
+    assert "Recalibrate" in panel.calibrate_btn.accessibleName()
+    assert not panel.calibrate_btn.icon().isNull()
 
 
 def test_prompt_unconfigured_offset_dialog_options(monkeypatch):

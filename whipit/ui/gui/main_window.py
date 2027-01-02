@@ -503,7 +503,6 @@ class MainWindow(QMainWindow):
 
         # Multi-Drive QTabWidget (The tabs ARE the drive selector)
         self.tab_widget = QTabWidget()
-        self.tab_widget.setDocumentMode(True)
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
         root_layout.addWidget(self.tab_widget)
 
@@ -623,6 +622,7 @@ class MainWindow(QMainWindow):
                     p.session.disc_number,
                     p.session.total_discs,
                     p.session.mbid,
+                    getattr(p.session, "discogs_release_id", None),
                     bool(p.session.mb_release_overridden),
                     bool(p.session.auto_mb_release_overridden),
                     getattr(p.session, "disc_number_source", None),
@@ -701,12 +701,22 @@ class MainWindow(QMainWindow):
 
                 collision_panels: set[DrivePanel] = set()
                 unassigned_panels: set[DrivePanel] = set()
+                unconfirmed_assigned = [
+                    p for p in panels
+                    if not _is_worker_running(p.worker)
+                    and not self._is_confirmed_disc_panel(p)
+                    and p.session.disc_number is not None
+                ]
+                unconfirmed_assigned.sort(key=lambda p: bool(p.session.auto_mb_release_overridden))
                 for p in panels:
-                    if _is_worker_running(p.worker) or self._is_confirmed_disc_panel(p):
-                        continue
-                    if p.session.disc_number is None:
+                    if (
+                        not _is_worker_running(p.worker)
+                        and not self._is_confirmed_disc_panel(p)
+                        and p.session.disc_number is None
+                    ):
                         unassigned_panels.add(p)
-                    elif p.session.disc_number in claimed_discs:
+                for p in unconfirmed_assigned:
+                    if p.session.disc_number in claimed_discs:
                         collision_panels.add(p)
                     else:
                         claimed_discs.add(p.session.disc_number)

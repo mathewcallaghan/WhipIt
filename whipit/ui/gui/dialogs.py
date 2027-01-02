@@ -10,8 +10,8 @@ from collections import deque
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument
+from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -44,6 +44,7 @@ from PyQt6.QtWidgets import (
 from whipit import __version__
 from whipit.config import (
     DEFAULT_METADATA_PROVIDERS,
+    GITHUB_SPONSOR_URL,
     UserPreferences,
     get_log_dir,
     load_preferences,
@@ -51,6 +52,7 @@ from whipit.config import (
 )
 from whipit.launcher import get_about_logo_path
 from whipit.models import JobManifest, TrackInfo
+from whipit.net import is_strict_https_url
 from whipit.ripping.pre_emphasis import format_pre_emphasis_tracks
 from whipit.ui.base import (
     CalibrationAction,
@@ -173,14 +175,23 @@ def show_about_dialog(parent: Optional[QWidget] = None) -> None:
     <p>&bull; <b>AccurateRip &amp; MusicBrainz</b>: Sector verification &amp; release metadata</p>
     <p>&bull; <b>loudgain</b>: EBU R128 loudness normalization</p>
     <p>&bull; <b>PyQt6</b>: Desktop GUI framework</p>
+    <hr style="border: 0; border-top: 1px solid #2b3248;">
+    <p style="text-align: center; font-size: 11px; color: #94a3b8;">
+        If WhipIt helps you archive your audio collection, consider supporting ongoing development on GitHub Sponsors!
+    </p>
     """
     box = QMessageBox(parent)
     box.setWindowModality(Qt.WindowModality.WindowModal)
     box.setWindowTitle("About WhipIt")
     box.setTextFormat(Qt.TextFormat.RichText)
     box.setText(about_text)
-    box.setStandardButtons(QMessageBox.StandardButton.Ok)
+    sponsor_btn = box.addButton("💖 Sponsor on GitHub", QMessageBox.ButtonRole.ActionRole)
+    ok_btn = box.addButton(QMessageBox.StandardButton.Ok)
+    if ok_btn is not None:
+        box.setDefaultButton(ok_btn)
     box.exec()
+    if box.clickedButton() == sponsor_btn and is_strict_https_url(GITHUB_SPONSOR_URL, ("github.com",)):
+        QDesktopServices.openUrl(QUrl(GITHUB_SPONSOR_URL))
 
 
 def prompt_empty_multi_drives_dialog(

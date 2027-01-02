@@ -811,3 +811,65 @@ def test_standalone_debug_window_modeless_operation_and_lifecycle(
         # Logging after close must be clean and not raise deleted QObject errors
         logging.getLogger("whipit.test.standalone").debug("post-close-safe")
         _configure_logging(prefs=UserPreferences(debug_mode=False))
+
+
+def test_github_sponsor_help_action_and_about_dialog(
+    win,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PyQt6.QtGui import QDesktopServices
+    from PyQt6.QtWidgets import QMessageBox
+
+    from whipit.config import GITHUB_SPONSOR_URL
+    from whipit.net import is_strict_https_url
+    from whipit.ui.gui.dialogs import show_about_dialog
+
+    assert is_strict_https_url(GITHUB_SPONSOR_URL, ("github.com",))
+
+    opened_urls: list[str] = []
+    monkeypatch.setattr(
+        QDesktopServices,
+        "openUrl",
+        lambda url: opened_urls.append(url.toString()) or True,
+    )
+
+    help_actions = [
+        act for act in win.menuBar().actions() if "help" in act.text().lower()
+    ]
+    assert len(help_actions) == 1
+    help_menu = help_actions[0].menu()
+    assert help_menu is not None
+    assert win.sponsor_act in help_menu.actions()
+    assert "Sponsor" in win.sponsor_act.toolTip()
+
+    win.sponsor_act.trigger()
+    assert opened_urls == [GITHUB_SPONSOR_URL]
+
+    opened_urls.clear()
+    click_sponsor = True
+    seen_texts: list[str] = []
+
+    def spy_exec(self_box: QMessageBox) -> int:
+        seen_texts.append(self_box.text())
+        sponsor_btn = next(
+            (b for b in self_box.buttons() if "Sponsor on GitHub" in b.text()),
+            None,
+        )
+        ok_btn = self_box.button(QMessageBox.StandardButton.Ok)
+        assert sponsor_btn is not None
+        assert ok_btn is not None
+        assert self_box.defaultButton() is ok_btn
+        target = sponsor_btn if click_sponsor else ok_btn
+        target.click()
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", spy_exec)
+
+    show_about_dialog(win)
+    assert opened_urls == [GITHUB_SPONSOR_URL]
+    assert "GitHub Sponsors" in seen_texts[0]
+
+    opened_urls.clear()
+    click_sponsor = False
+    show_about_dialog(win)
+    assert opened_urls == []

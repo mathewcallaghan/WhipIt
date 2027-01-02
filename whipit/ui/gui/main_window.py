@@ -9,8 +9,8 @@ import shlex
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QObject, QProcess, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QFont, QGuiApplication, QIcon, QTextCursor
+from PyQt6.QtCore import QObject, QProcess, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QFont, QGuiApplication, QIcon, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import (
 from whipit import __version__
 from whipit.audio.metadata import _MBID_RE, split_disc_suffix
 from whipit.config import (
+    GITHUB_SPONSOR_URL,
     UserPreferences,
     close_tray,
     eject_drive,
@@ -44,6 +45,7 @@ from whipit.config import (
 )
 from whipit.launcher import get_icon_path, install_icon, resolve_executable_path
 from whipit.models import JobManifest, ReleaseOption, WorkflowState
+from whipit.net import is_strict_https_url
 from whipit.recovery import RecoveryCoordinator
 from whipit.ripping.identify import DiscInspectionResult
 from whipit.ripping.whipper import WhipperEvent
@@ -454,6 +456,7 @@ class MainWindow(QMainWindow):
         prefs_act.triggered.connect(self.open_preferences)
 
         help_menu = menubar.addMenu("&Help")
+        help_menu.setToolTipsVisible(True)
         check_update_act = help_menu.addAction("Check for &Updates...")
         check_update_act.triggered.connect(self.check_for_updates)
 
@@ -463,6 +466,12 @@ class MainWindow(QMainWindow):
         debug_win_act = help_menu.addAction("&Live Debug Console...")
         debug_win_act.setShortcut("Ctrl+Shift+D")
         debug_win_act.triggered.connect(self.open_debug_window)
+
+        help_menu.addSeparator()
+        self.sponsor_act = help_menu.addAction("💖 Support Development on GitHub...")
+        self.sponsor_act.setToolTip("Open GitHub Sponsors page in default web browser")
+        self.sponsor_act.setStatusTip("Open GitHub Sponsors page in default web browser")
+        self.sponsor_act.triggered.connect(self._open_sponsor_page)
 
         help_menu.addSeparator()
         about_act = help_menu.addAction("&About WhipIt")
@@ -1267,6 +1276,10 @@ class MainWindow(QMainWindow):
         else:
             self._append_console(f"[ERROR] {message}")
             show_message_dialog(self, QMessageBox.Icon.Warning, "Update Failed", message)
+
+    def _open_sponsor_page(self) -> None:
+        if is_strict_https_url(GITHUB_SPONSOR_URL, ("github.com",)):
+            QDesktopServices.openUrl(QUrl(GITHUB_SPONSOR_URL))
 
     def show_about(self) -> None:
         show_about_dialog(self)

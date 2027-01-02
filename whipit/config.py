@@ -25,6 +25,7 @@ from whipit.naming import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_GITHUB_REPO = "mathewcallaghan/WhipIt"
+GITHUB_SPONSOR_URL = "https://github.com/sponsors/mathewcallaghan"
 DEFAULT_METADATA_PROVIDERS: Tuple[str, ...] = ("musicbrainz", "discogs", "cdtext")
 SUPPORTED_METADATA_PROVIDERS: Tuple[str, ...] = ("musicbrainz", "discogs", "cdtext", "acoustid")
 

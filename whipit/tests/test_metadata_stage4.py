@@ -9,10 +9,10 @@ import pytest
 
 from whipit.bootstrap import OPTIONAL_TOOLS, detect_package_manager
 from whipit.config import UserPreferences
-from whipit.metadata.base import ProviderRateLimiter
-from whipit.metadata.providers import AcoustIDProvider
-from whipit.models import AlbumMetadata, JobManifest
-from whipit.services.metadata_aggregator_service import MetadataAggregatorService
+from whipit.metadata.base import ProviderLookupResult, ProviderRateLimiter
+from whipit.metadata.providers import AcoustIDProvider, DiscogsProvider, extract_discogs_release_id
+from whipit.models import AlbumMetadata, JobManifest, ReleaseOption, TrackInfo
+from whipit.services.metadata_aggregator_service import AggregatedMetadataResult, MetadataAggregatorService
 from whipit.services.stage_metadata_service import StageMetadataService
 from whipit.state_store import ManifestStore
 from whipit.transaction import ArchiveTransactionManager
@@ -239,3 +239,169 @@ def test_transaction_detects_different_discogs_release_downgrade(
     is_dg, warning = tx._detect_downgrade(final_flac)
     assert is_dg is True
     assert warning is not None and "Discogs release" in warning
+
+
+def test_extract_discogs_release_id_patterns() -> None:
+    assert extract_discogs_release_id("https://www.discogs.com/release/987654") == "987654"
+    assert extract_discogs_release_id("http://discogs.com/release/987654-Massive-Attack-Mezzanine") == "987654"
+    assert extract_discogs_release_id("https://www.discogs.com/it/release/987654-Title?ev=item-vc") == "987654"
+    assert extract_discogs_release_id("discogs.com/release/987654") == "987654"
+    assert extract_discogs_release_id("www.discogs.com/release/987654/") == "987654"
+    assert extract_discogs_release_id("discogs:987654") == "987654"
+    assert extract_discogs_release_id("DISCOGS: 987654") == "987654"
+    assert extract_discogs_release_id("r987654") == "987654"
+    assert extract_discogs_release_id("R987654") == "987654"
+    assert extract_discogs_release_id("[r987654]") == "987654"
+
+    assert extract_discogs_release_id(None) is None
+    assert extract_discogs_release_id("") is None
+    assert extract_discogs_release_id("   ") is None
+    assert extract_discogs_release_id("987654") is None
+    assert extract_discogs_release_id("724384559922") is None
+    assert extract_discogs_release_id("WBRCD4") is None
+    assert extract_discogs_release_id("R-1234") is None
+    assert extract_discogs_release_id("https://www.discogs.com/master/987654") is None
+    assert extract_discogs_release_id("https://www.discogs.com/search/?q=release/987654") is None
+    assert extract_discogs_release_id("https://evil-discogs.com/release/987654") is None
+    assert extract_discogs_release_id("r1234567890123") is None
+
+
+def test_aggregator_resolve_by_discogs_release_id_and_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_if_called(*a: object, **kw: object) -> ProviderLookupResult:
+        raise AssertionError("Barcode search should not run for direct Discogs Release ID queries")
+
+    monkeypatch.setattr("whipit.metadata.providers.musicbrainz_provider.MusicBrainzProvider.fetch_by_barcode", fail_if_called)
+    monkeypatch.setattr(DiscogsProvider, "fetch_by_barcode", fail_if_called)
+
+    seen_ids: list[str] = []
+
+    def mock_fetch_release(
+        self: DiscogsProvider,
+        release_id: str,
+        *,
+        expected_tracks: int | None = None,
+        timeout: float = 10.0,
+        cancel_event: object = None,
+    ) -> ProviderLookupResult:
+        seen_ids.append(release_id)
+        return ProviderLookupResult(
+            provider_id="discogs",
+            success=True,
+            releases=[
+                ReleaseOption(
+                    mbid=f"discogs:{release_id}",
+                    source_provider="discogs",
+                    external_id=release_id,
+                    artist="Massive Attack",
+                    title="Mezzanine (Made in Germany)",
+                    disc_number=1,
+                    total_discs=2,
+                    tracks=[
+                        TrackInfo(number=1, title="Angel", duration="06:19"),
+                        TrackInfo(number=2, title="Risingson", duration="04:58"),
+                    ],
+                )
+            ],
+        )
+
+    monkeypatch.setattr(DiscogsProvider, "fetch_by_release_id", mock_fetch_release)
+
+    prefs = UserPreferences(metadata_providers=["musicbrainz", "discogs"], discogs_token="tok-secret-dg")
+    res = MetadataAggregatorService(prefs=prefs).resolve_by_barcode(
+        "https://www.discogs.com/release/987654-Massive-Attack-Mezzanine",
+        expected_tracks=2,
+        occupied_disc_numbers={1},
+    )
+    assert seen_ids == ["987654"]
+    assert res.source_provider == "discogs"
+    assert res.checked_providers == ["discogs"]
+    assert len(res.releases) == 1
+    assert res.releases[0].external_id == "987654"
+    assert res.releases[0].title == "Mezzanine"
+    assert res.releases[0].disc_number == 2
+
+    prefs_no_tok = UserPreferences(metadata_providers=["musicbrainz", "discogs"], discogs_token=None)
+    res_unconf = MetadataAggregatorService(prefs=prefs_no_tok).resolve_by_barcode("[r987654]")
+    assert res_unconf.releases == []
+    assert res_unconf.checked_providers == []
+    assert res_unconf.skipped_providers == {"discogs": "API token not configured"}
+    assert any("token" in w.lower() for w in res_unconf.warnings)
+
+    monkeypatch.setattr(
+        DiscogsProvider,
+        "fetch_by_release_id",
+        lambda self, rid, **kw: ProviderLookupResult(
+            provider_id="discogs",
+            success=False,
+            unavailable=True,
+            error_message="Request failed with tok-secret-dg",
+        ),
+    )
+    res_err = MetadataAggregatorService(prefs=prefs).resolve_by_barcode("discogs:987654")
+    assert res_err.releases == []
+    assert res_err.checked_providers == ["discogs"]
+    assert "discogs" in res_err.failed_providers
+    assert "tok-secret-dg" not in res_err.failed_providers["discogs"]
+    assert "***REDACTED***" in res_err.failed_providers["discogs"]
+
+
+def test_drive_panel_barcode_lookup_discogs_release_id_and_missing_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PyQt6.QtWidgets import QApplication
+    from whipit.ui.gui.drive_panel import DrivePanel
+
+    _ = QApplication.instance() or QApplication([])
+    panel = DrivePanel(device="/dev/sr0")
+
+    tip = panel.lookup_barcode_btn.toolTip().lower()
+    assert "barcode" in tip and "discogs" in tip and "release id" in tip
+
+    rel = ReleaseOption(
+        mbid="discogs:987654",
+        source_provider="discogs",
+        external_id="987654",
+        artist="Massive Attack",
+        title="Mezzanine",
+        year="1998",
+        tracks=[
+            TrackInfo(number=1, title="Angel", duration="06:19"),
+            TrackInfo(number=2, title="Risingson", duration="04:58"),
+        ],
+    )
+    agg = AggregatedMetadataResult(
+        releases=[rel],
+        source_provider="discogs",
+        checked_providers=["discogs"],
+    )
+    query_url = "https://www.discogs.com/release/987654"
+    panel.rip_progress_bar.setRange(0, 0)
+    panel.rip_progress_bar.setFormat(f"Looking up barcode/release ID {query_url}...")
+    panel._on_barcode_lookup_finished(query_url, agg)
+
+    assert panel.rip_progress_bar.maximum() == 100
+    assert panel.rip_progress_bar.format() == "Idle"
+    assert panel.session.artist == "Massive Attack"
+    assert panel.session.discogs_release_id == "987654"
+    assert panel.session.discogs_url == "https://www.discogs.com/release/987654"
+    assert panel.track_table.rowCount() == 2
+    assert panel.unknown_chk.isChecked() is True
+    assert panel.uncataloged_badge.isHidden() is False
+    assert "Discogs (Release ID)" in panel.uncataloged_badge.text()
+    assert "Release ID match" in panel.phase_detail_lbl.text()
+    assert panel.external_links_lbl.isHidden() is False
+    assert "https://www.discogs.com/release/987654" in panel.external_links_lbl.text()
+
+    shown: list[str] = []
+    monkeypatch.setattr(
+        "whipit.ui.gui.drive_panel.show_message_dialog",
+        lambda parent, icon, title, msg: shown.append(msg),
+    )
+    agg_unconf = AggregatedMetadataResult(
+        releases=[],
+        skipped_providers={"discogs": "API token not configured"},
+        warnings=["Discogs API token required for Discogs Release ID lookup."],
+    )
+    panel._on_barcode_lookup_finished("[r987654]", agg_unconf)
+    assert len(shown) == 1
+    assert "Discogs API token required" in shown[0]

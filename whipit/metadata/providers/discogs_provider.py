@@ -23,6 +23,9 @@ from whipit.net import fetch_bounded
 logger = logging.getLogger(__name__)
 _DISCOGS_SUFFIXES = ("discogs.com",)
 _RE_DISCOGS_ID = re.compile(r"^\d{1,12}$")
+_RE_DISCOGS_PREFIX = re.compile(r"^(?:discogs\s*:\s*|r)(\d{1,12})$", re.IGNORECASE)
+_RE_DISCOGS_BRACKET = re.compile(r"^\[r(\d{1,12})\]$", re.IGNORECASE)
+_RE_DISCOGS_URL_PATH = re.compile(r"^/(?:[^/]+/)?release/(\d{1,12})(?:[-/].*)?$", re.IGNORECASE)
 _RE_ARTIST_NUM_SUFFIX = re.compile(r"\s+\(\d+\)$")
 _RE_DISCOGS_DISC_POS = re.compile(r"^(?:CD|DISC)?\s*(\d+)[-.]\d+[A-Za-z]?$", re.IGNORECASE)
 _DISCOGS_LIMITER = ProviderRateLimiter(1.05)
@@ -49,6 +52,28 @@ def _join_discogs_artists(artists: Any) -> str:
             parts.append(f" {join_str} " if join_str and join_str != "," else (", " if join_str == "," else " "))
     joined = "".join(parts).strip()
     return joined or "Unknown Artist"
+
+
+def extract_discogs_release_id(query: Optional[str]) -> Optional[str]:
+    """Extracts a Discogs numeric release ID from a Discogs URL or explicit ID prefix."""
+    clean = (query or "").strip()
+    if not clean:
+        return None
+
+    m_pref = _RE_DISCOGS_PREFIX.fullmatch(clean) or _RE_DISCOGS_BRACKET.fullmatch(clean)
+    if m_pref:
+        return m_pref.group(1)
+
+    if "discogs.com" in clean.lower():
+        candidate = clean if clean.lower().startswith(("http://", "https://")) else f"https://{clean}"
+        parsed = urllib.parse.urlsplit(candidate)
+        host = (parsed.hostname or "").lower()
+        if host == "discogs.com" or host.endswith(".discogs.com"):
+            m_path = _RE_DISCOGS_URL_PATH.match(parsed.path or "")
+            if m_path:
+                return m_path.group(1)
+
+    return None
 
 
 def extract_discogs_artwork_url(release_payload: Dict[str, Any]) -> Optional[str]:

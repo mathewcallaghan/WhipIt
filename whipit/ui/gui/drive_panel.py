@@ -58,6 +58,7 @@ from whipit.config import (
     store_whipper_defeats_cache,
 )
 from whipit.metadata.protection import is_copy_protected_disc
+from whipit.metadata.providers import extract_discogs_release_id
 from whipit.models import JobManifest, ReleaseOption, TrackInfo, WorkflowState
 from whipit.net import is_strict_https_url
 from whipit.ripping.identify import DiscInspectionResult
@@ -1077,7 +1078,7 @@ class DrivePanel(QWidget):
         self.lookup_barcode_btn.setFixedSize(32, 26)
         self.lookup_barcode_btn.setAccessibleName("Lookup Barcode")
         self.lookup_barcode_btn.setToolTip(
-            "Look up album metadata by cover barcode (UPC/EAN) or catalog number"
+            "Look up disc metadata by barcode (UPC/EAN), catalog number, or Discogs Release ID / URL"
         )
         self.lookup_barcode_btn.clicked.connect(self._open_barcode_lookup_dialog)
         table_header.addWidget(self.lookup_barcode_btn)
@@ -1744,8 +1745,8 @@ class DrivePanel(QWidget):
             return
         query, ok = QInputDialog.getText(
             self,
-            "Lookup by Barcode",
-            "Enter the barcode (UPC/EAN) or catalog number from the CD cover:",
+            "Lookup by Barcode / Release ID",
+            "Enter barcode (UPC/EAN), catalog number, or Discogs Release ID / URL:",
             text=self.session.barcode or "",
         )
         if not ok or not query.strip():
@@ -1811,7 +1812,7 @@ class DrivePanel(QWidget):
 
         self._set_controls_running(True)
         self.rip_progress_bar.setRange(0, 0)
-        self.rip_progress_bar.setFormat(f"Looking up barcode {query}...")
+        self.rip_progress_bar.setFormat(f"Looking up barcode/release ID {query}...")
         self.phase_detail_lbl.setText(f"Searching configured providers for '{query}'...")
 
         WorkerClass = _get_override("BarcodeLookupWorker", BarcodeLookupWorker)
@@ -1834,7 +1835,7 @@ class DrivePanel(QWidget):
         self.barcode_worker = None
         self._set_controls_running(False)
         self.start_btn.setEnabled(self.is_ready_to_rip)
-        if self.rip_progress_bar.format().startswith("Looking up barcode "):
+        if self.rip_progress_bar.format().startswith("Looking up barcode/release ID "):
             self.rip_progress_bar.setRange(0, 100)
             self.rip_progress_bar.setValue(0)
             self.rip_progress_bar.setFormat("Idle")
@@ -1842,7 +1843,7 @@ class DrivePanel(QWidget):
     def _on_barcode_lookup_finished(self, query: str, result: Any) -> None:
         self._set_controls_running(False)
         self.start_btn.setEnabled(self.is_ready_to_rip)
-        if self.rip_progress_bar.format().startswith("Looking up barcode "):
+        if self.rip_progress_bar.format().startswith("Looking up barcode/release ID "):
             self.rip_progress_bar.setRange(0, 100)
             self.rip_progress_bar.setValue(0)
             self.rip_progress_bar.setFormat("Idle")
@@ -1873,21 +1874,37 @@ class DrivePanel(QWidget):
                 self.session.barcode = digits
             self.unknown_chk.setChecked(True)
 
+            is_release_id = bool(extract_discogs_release_id(query))
             prov_labels = {"musicbrainz": "MusicBrainz", "discogs": "Discogs", "cdtext": "CD-TEXT"}
             prov_disp = prov_labels.get(prov, prov.upper())
-            self.uncataloged_badge.setText(f"ℹ {prov_disp} (Barcode)")
-            self.uncataloged_badge.setStyleSheet(LED_PILL_CYAN)
-            self.uncataloged_badge.setToolTip(
-                f"Metadata matched via barcode/catalog lookup from {prov_disp} (not TOC-verified)."
-            )
-            self.uncataloged_badge.setVisible(True)
-            self.album_title_lbl.setText(self.session.display_title)
-            self._populate_track_table(list(self.session.tracks))
-            self._update_links_display()
-            self.phase_detail_lbl.setText(f"✓ Barcode match ({prov_disp}): {self.session.display_title}")
-            self.log_emitted.emit(
-                f"[{self.device_path or 'Drive'}] Barcode '{query}' matched {len(releases)} release(s) via {prov_disp}."
-            )
+            if is_release_id and prov == "discogs":
+                self.uncataloged_badge.setText(f"ℹ {prov_disp} (Release ID)")
+                self.uncataloged_badge.setStyleSheet(LED_PILL_CYAN)
+                self.uncataloged_badge.setToolTip(
+                    "Metadata matched via direct Discogs Release ID / URL lookup (not TOC-verified)."
+                )
+                self.uncataloged_badge.setVisible(True)
+                self.album_title_lbl.setText(self.session.display_title)
+                self._populate_track_table(list(self.session.tracks))
+                self._update_links_display()
+                self.phase_detail_lbl.setText(f"✓ Release ID match ({prov_disp}): {self.session.display_title}")
+                self.log_emitted.emit(
+                    f"[{self.device_path or 'Drive'}] Release ID '{query}' matched release {chosen.external_id or ''} via {prov_disp}."
+                )
+            else:
+                self.uncataloged_badge.setText(f"ℹ {prov_disp} (Barcode)")
+                self.uncataloged_badge.setStyleSheet(LED_PILL_CYAN)
+                self.uncataloged_badge.setToolTip(
+                    f"Metadata matched via barcode/catalog lookup from {prov_disp} (not TOC-verified)."
+                )
+                self.uncataloged_badge.setVisible(True)
+                self.album_title_lbl.setText(self.session.display_title)
+                self._populate_track_table(list(self.session.tracks))
+                self._update_links_display()
+                self.phase_detail_lbl.setText(f"✓ Barcode match ({prov_disp}): {self.session.display_title}")
+                self.log_emitted.emit(
+                    f"[{self.device_path or 'Drive'}] Barcode '{query}' matched {len(releases)} release(s) via {prov_disp}."
+                )
 
             if len(releases) > 1:
                 self.release_combo.blockSignals(True)
@@ -1947,7 +1964,9 @@ class DrivePanel(QWidget):
             return
 
         checked = list(getattr(result, "checked_providers", None) or ())
+        skipped = dict(getattr(result, "skipped_providers", None) or {})
         failed = dict(getattr(result, "failed_providers", None) or {})
+        warnings_list = list(getattr(result, "warnings", None) or ())
         prov_names = {"musicbrainz": "MusicBrainz", "discogs": "Discogs"}
         if checked:
             parts = [
@@ -1955,6 +1974,10 @@ class DrivePanel(QWidget):
                 for p in checked
             ]
             msg = f"No matching releases found for '{query}' (checked: {', '.join(parts)})."
+        elif warnings_list:
+            msg = warnings_list[0]
+        elif skipped.get("discogs") == "API token not configured" and extract_discogs_release_id(query):
+            msg = "Discogs API token required for Discogs Release ID lookup."
         else:
             msg = f"No eligible metadata providers could query '{query}'."
         self.phase_detail_lbl.setText(f"ℹ {msg}")

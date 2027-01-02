@@ -17,6 +17,7 @@ from whipit.metadata.providers import (
     DiscogsProvider,
     MusicBrainzProvider,
     extract_discogs_artwork_url,
+    extract_discogs_release_id,
 )
 from whipit.models import AlbumMetadata, DiscTOCInfo, ReleaseOption, TrackInfo
 from whipit.naming import format_album_stem
@@ -373,6 +374,55 @@ class MetadataAggregatorService:
         fallback_provider: Optional[str] = None
         secrets = prefs.configured_secrets()
         mb_unavailable = False
+
+        explicit_dg_id = extract_discogs_release_id(raw_query)
+        if explicit_dg_id:
+            logger.info("Identified direct Discogs release query (id=%s).", explicit_dg_id)
+            discogs = DiscogsProvider(api_token=prefs.discogs_token)
+            if not discogs.is_configured():
+                return AggregatedMetadataResult(
+                    skipped_providers={"discogs": "API token not configured"},
+                    warnings=["Discogs API token required for Discogs Release ID lookup."],
+                )
+            checked_providers.append("discogs")
+            det_res = discogs.fetch_by_release_id(
+                explicit_dg_id,
+                expected_tracks=expected_tracks,
+                timeout=timeout,
+                cancel_event=cancel_event,
+            )
+            for warn in det_res.warnings:
+                warnings.append(redact_secrets(warn, secrets))
+            if det_res.unavailable or det_res.rate_limited or (not det_res.success and det_res.error_message):
+                raw_err = det_res.error_message or ("Rate limited" if det_res.rate_limited else "Provider unavailable")
+                safe_err = redact_secrets(raw_err, secrets)
+                failed_providers["discogs"] = safe_err
+                logger.warning("discogs release ID lookup failed (id=%s): %s", explicit_dg_id, safe_err)
+            if det_res.releases:
+                r = _apply_context_disc_slot(
+                    det_res.releases[0],
+                    occupied_disc_numbers,
+                    provider_id="discogs",
+                )
+                cleaned = r.model_copy(
+                    update={"title": clean_album_title(r.title, disambiguation=r.disambiguation)}
+                )
+                return AggregatedMetadataResult(
+                    releases=[cleaned],
+                    source_provider="discogs",
+                    warnings=warnings,
+                    checked_providers=checked_providers,
+                    skipped_providers=skipped_providers,
+                    failed_providers=failed_providers,
+                )
+            return AggregatedMetadataResult(
+                releases=[],
+                source_provider=None,
+                warnings=warnings,
+                checked_providers=checked_providers,
+                skipped_providers=skipped_providers,
+                failed_providers=failed_providers,
+            )
 
         digits = re.sub(r"\D+", "", raw_query)
         is_barcode = bool(len(digits) >= 6 and re.fullmatch(r"[\d\s-]+", raw_query))
